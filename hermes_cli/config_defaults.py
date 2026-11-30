@@ -415,6 +415,12 @@ DEFAULT_CONFIG = {
         # true: a sandbox background job's log is read once more after it exits, so a line written just
         # before the exit is kept (upstream finishes on the exit without reading again).
         "read_output_after_exit": False,
+        # How a daemon's "busy" refusal of a new container begins (a gate capping containers at once). Set, such a
+        # docker run is asked again every docker_busy_retry_seconds for at most docker_busy_wait_seconds, then fails
+        # with the daemon's own message; empty = upstream (fails at once, the message dropped).
+        "docker_busy_refusal": "",
+        "docker_busy_wait_seconds": 0,
+        "docker_busy_retry_seconds": 5,
     },
 
     "web": {
