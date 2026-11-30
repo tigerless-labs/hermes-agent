@@ -49,6 +49,18 @@ _DOCKER_SEARCH_PATHS = [
 _docker_executable: Optional[str] = None  # resolved once, cached
 _ENV_VAR_NAME_RE = _SHELL_ENV_NAME_RE
 _ENVIRONMENT_LABEL_KEY = "hermes-environment"
+# terminal.docker_kept_disk: a session sandbox may carry a kept disk, <hermes home>/kept-disks/<name>, whose
+# home and workspace parts replace the /root and /workspace tmpfs and outlive every sandbox that carried them.
+KEPT_DISKS_DIR = "kept-disks"
+KEPT_DISK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}")
+
+
+def kept_disk_dirs(name: str) -> Optional[tuple[str, str]]:
+    """``(home, workspace)`` of the kept disk *name*, or None when the name is not a plain kept-disk name."""
+    if not isinstance(name, str) or not KEPT_DISK_NAME.fullmatch(name):
+        return None
+    disk = get_hermes_home() / KEPT_DISKS_DIR / name
+    return str(disk / "home"), str(disk / "workspace")
 
 
 def _normalize_forward_env_names(forward_env: list[str] | None) -> list[str]:
@@ -655,7 +667,8 @@ class DockerEnvironment(BaseEnvironment):
         shm_size: str = _DEFAULT_SHM_SIZE,
         shared_container_key: str = "",
         snap_compat: bool = False,
-        image_pinned: bool = False):
+        image_pinned: bool = False,
+        kept_disk: str = ""):
         if cwd == "~":
             cwd = "/root"
         super().__init__(cwd=cwd, timeout=timeout)
@@ -672,6 +685,7 @@ class DockerEnvironment(BaseEnvironment):
         self._init_env_values: dict[str, str] = {}
         self._workspace_dir: Optional[str] = None
         self._home_dir: Optional[str] = None
+        self._kept_disk_dirs = kept_disk_dirs(kept_disk) if kept_disk else None
         logger.info("DockerEnvironment volumes: %s", volumes)
         if volumes is not None and not isinstance(volumes, list):
             logger.warning("docker_volumes config is not a list: %r", volumes)
@@ -888,6 +902,15 @@ class DockerEnvironment(BaseEnvironment):
                 self._workspace_dir = str(sandbox / "workspace")
                 os.makedirs(self._workspace_dir, exist_ok=True)
                 writable_args += ["-v", f"{self._workspace_dir}:/workspace"]
+        elif getattr(self, "_kept_disk_dirs", None):
+            # Never _home_dir/_workspace_dir: those are removed at close, a kept disk outlives the sandbox.
+            kept_home, kept_workspace = self._kept_disk_dirs
+            os.makedirs(kept_home, exist_ok=True)
+            writable_args += ["-v", f"{kept_home}:/root"]
+            if mount_workspace:
+                os.makedirs(kept_workspace, exist_ok=True)
+                writable_args += ["-v", f"{kept_workspace}:/workspace"]
+            writable_args += ["--tmpfs", "/home:rw,exec,size=1g"]
         else:
             writable_args += ["--tmpfs", "/workspace:rw,exec,size=10g"] if mount_workspace else []
             writable_args += ["--tmpfs", "/home:rw,exec,size=1g", "--tmpfs", "/root:rw,exec,size=1g"]

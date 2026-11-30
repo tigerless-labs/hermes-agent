@@ -385,6 +385,9 @@ DEFAULT_CONFIG = {
         # "chat": each chat writes and mounts only its own cache/<kind>/chats/<chat> (uploads, screenshots,
         # web pages, spillover), media delivery refuses other chats' files, chat-less sessions mount none.
         "docker_cache_scope": "shared",
+        # true: a session sandbox whose task registered a kept_disk override mounts <hermes home>/kept-disks/<name>
+        # home and workspace at /root and /workspace instead of tmpfs; the disk outlives the sandbox.
+        "docker_kept_disk": False,
         # true: the terminal tool words waiting as background work that wakes the model when it exits
         # (messaging gateways), and a foreground command whose sleeps reach the limit below starts there.
         "wait_in_background": False,
