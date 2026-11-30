@@ -138,7 +138,7 @@ def _build_local_env(*, cwd, timeout, local_config=None, **_):
 
 def _build_docker_env(*, image, cwd, timeout, cc, task_id, host_cwd, **_):
     from tools.terminal_tool import (_docker_session_isolation_enabled, _has_isolation_overrides,
-                                     _maybe_reap_docker_orphans)
+                                     _maybe_reap_docker_orphans, _task_kept_disk)
     # One-shot reaper for labeled containers orphaned by prior Hermes processes that died before
     # atexit (SIGKILL / OOM / closed terminal); ``terminal.docker_orphan_reaper: false`` disables it.
     _maybe_reap_docker_orphans(cc)
@@ -150,6 +150,9 @@ def _build_docker_env(*, image, cwd, timeout, cc, task_id, host_cwd, **_):
     kwargs = {out: cc.get(key, default) for out, key, default in _DOCKER_KWARGS}
     if session_scoped:
         kwargs["persist_across_processes"] = False
+    kept_disk = _task_kept_disk(task_id) if session_scoped else ""
+    if kept_disk:
+        kwargs["kept_disk"] = kept_disk
     docker_env_obj = _DockerEnvironment(image=image, cwd=cwd, timeout=timeout, task_id=task_id, host_cwd=host_cwd,
                                         **_resources(cc), **kwargs)
     # Marker read by is_persistent_env(): a session-scoped container survives BETWEEN turns (skip
