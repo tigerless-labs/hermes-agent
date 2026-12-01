@@ -1,6 +1,6 @@
 """A plugin's client tool search on the Anthropic Messages API (tools.anthropic_tool_references): the tools sent
 up front never change while tools load, a loaded tool goes out marked defer_loading, and the search's tool_result
-names what it loaded with tool_reference blocks instead of carrying the definitions."""
+names what it loaded with tool_reference blocks alone instead of carrying the definitions."""
 
 import json
 from types import SimpleNamespace
@@ -93,12 +93,39 @@ def test_nothing_goes_out_deferred_before_a_search_loads_it():
     assert _deferred(_kwargs(QUESTION)) == []
 
 
-def test_the_search_result_names_what_it_loaded_and_keeps_the_rest_of_its_answer():
-    result, = _results(_kwargs(LOADED), "call_s1")
-    references_, rest = result["content"][:-1], result["content"][-1]
-    assert references_ == [{"type": "tool_reference", "tool_name": "notes__read_note"}]
-    assert rest["type"] == "text" and json.loads(rest["text"]) == NOTES
-    assert _full("notes__read_note")["description"] not in json.dumps(result)
+def _message_holding(kwargs, call_id):
+    return next(message for message in kwargs["messages"] if isinstance(message["content"], list)
+                and any(block.get("tool_use_id") == _sanitize_tool_id(call_id) for block in message["content"]))
+
+
+def test_the_search_result_holds_only_references_and_the_rest_of_its_answer_follows_it():
+    kwargs = _kwargs(LOADED)
+    result, = _results(kwargs, "call_s1")
+    assert result["content"] == [{"type": "tool_reference", "tool_name": "notes__read_note"}]
+    message = _message_holding(kwargs, "call_s1")
+    texts = [block for block in message["content"] if block.get("type") == "text"]
+    assert [json.loads(block["text"]) for block in texts] == [NOTES]
+    kinds = [block["type"] for block in message["content"]]
+    assert kinds.index("text") > max(i for i, kind in enumerate(kinds) if kind == "tool_result")
+    assert _full("notes__read_note")["description"] not in json.dumps(message)
+
+
+def test_in_the_exact_request_no_result_mixes_references_with_other_content():
+    history = LOADED + _search("call_s2", {"tools": [_full("notes__read_note"), _full("notes__list_notes")], **NOTES})
+    kwargs = _kwargs(history)
+    results = [block for message in kwargs["messages"] if isinstance(message["content"], list)
+               for block in message["content"] if block.get("type") == "tool_result"]
+    referencing = [result for result in results if isinstance(result["content"], list)
+                   and any(block.get("type") == "tool_reference" for block in result["content"])]
+    assert len(referencing) == 2
+    assert all({block["type"] for block in result["content"]} == {"tool_reference"} for result in referencing)
+    declared = {tool["name"] for tool in kwargs["tools"]}
+    assert all(block["tool_name"] in declared for result in referencing for block in result["content"])
+
+
+def test_a_search_that_loaded_only_tools_adds_no_text():
+    kwargs = _kwargs(QUESTION + _search("call_s1", {"tools": [_full("notes__read_note")]}))
+    assert [block["type"] for block in _message_holding(kwargs, "call_s1")["content"]] == ["tool_result"]
 
 
 def test_every_reference_names_a_tool_in_the_tool_array():
