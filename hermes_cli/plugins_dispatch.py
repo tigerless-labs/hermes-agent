@@ -67,11 +67,26 @@ def _policy_error_block_directive(hook_name: str, cb: Callable, exc: BaseExcepti
             "message": f"{hook_name} plugin callback {callback_name} raised {type(exc).__name__}: {str(exc)[:200]}"}
 
 # System-prompt sections are tightly bounded: they become high-trust prompt bytes charged every turn.
-SYSTEM_PROMPT_SECTION_POSITIONS = frozenset({"after_memory"})
+# Lara fork: "after_persona" sits right after the identity, in the stable prefix sessions share.
+SYSTEM_PROMPT_SECTION_POSITIONS = frozenset({"after_memory", "after_persona"})
 DEFAULT_SYSTEM_PROMPT_SECTION_MAX_CHARS = 4_000
 MAX_SYSTEM_PROMPT_SECTION_CHARS = 4_000
 MAX_SYSTEM_PROMPT_SECTIONS = 32
 MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS = 8_000
+
+
+def load_config_readonly() -> dict:
+    from hermes_cli.config import load_config_readonly as load
+    return load() or {}
+
+
+def _sections_total_chars() -> int:
+    """Lara fork: plugins.prompt_sections_total_chars, else the upstream total."""
+    try:
+        budget = (load_config_readonly().get("plugins") or {}).get("prompt_sections_total_chars")
+    except Exception:
+        budget = None
+    return budget if isinstance(budget, int) and budget > 0 else MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS
 _SYSTEM_PROMPT_SECTION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 _SYSTEM_PROMPT_SECTION_HEADING_PREFIX = "## Plugin Context: "
 PLUGIN_SECTIONS_START = "<!-- hermes-plugin-sections:start -->"
@@ -531,6 +546,7 @@ class PluginDispatchMixin:
         frozen_info = types.MappingProxyType(dict(session_info))
         rendered: list[RenderedPluginSystemPromptSection] = []
         total_chars = len(PLUGIN_SECTIONS_START) + len(PLUGIN_SECTIONS_END) + 2
+        total_budget = _sections_total_chars()
         for _section_id, section in sorted(self._system_prompt_sections.items()):
             if len(rendered) >= MAX_SYSTEM_PROMPT_SECTIONS:
                 logger.warning(
@@ -543,11 +559,11 @@ class PluginDispatchMixin:
             rendered_chars = len(format_system_prompt_section(section.id, text))
             if rendered:
                 rendered_chars += 2  # canonical ``\n\n`` separator
-            if total_chars + rendered_chars > MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS:
+            if total_chars + rendered_chars > total_budget:
                 logger.warning(
                     "Plugin system prompt section %s (%s) exceeded the aggregate "
                     "session budget (%d chars) and was skipped", section.id, section.plugin,
-                    MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS)
+                    total_budget)
                 continue
             rendered.append(
                 RenderedPluginSystemPromptSection(

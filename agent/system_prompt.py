@@ -91,6 +91,7 @@ def _plugin_session_info(agent: Any) -> dict[str, str]:
         cwd = ""
     info = {k: str(getattr(agent, k, None) or "") for k in ("session_id", "model", "provider", "platform")}
     info.update(profile_name=_active_profile_name(agent, _ambient_plugin_profile_name), cwd=cwd)
+    info["chat_type"] = str(getattr(agent, "_chat_type", None) or "")  # Lara fork: dm, group, channel, thread
     return info
 
 
@@ -119,7 +120,7 @@ def _frozen_plugin_prompt_sections(agent: Any) -> tuple:
         return agent._plugin_system_prompt_sections_snapshot
     stored_prompt = getattr(agent, "_cached_system_prompt", None)
     if isinstance(stored_prompt, str) and stored_prompt:
-        rendered = _restore_plugin_prompt_sections(stored_prompt)
+        rendered = _restore_persona_sections(agent, stored_prompt) + _restore_plugin_prompt_sections(stored_prompt)
     else:
         try:
             from hermes_cli.plugins import render_system_prompt_sections
@@ -162,9 +163,33 @@ def _restore_plugin_prompt_sections(prompt: str) -> tuple:
     return tuple(restored) if format_system_prompt_sections(restored) == framed else ()
 
 
+def _restore_persona_sections(agent: Any, prompt: str) -> tuple:
+    """Lara fork: the "after_persona" frame, accepted only where core puts it — right after the identity."""
+    from hermes_cli.plugins import (
+        PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START, RenderedPluginSystemPromptSection, format_system_prompt_sections,
+    )
+    try:
+        cc_len = getattr(getattr(agent, "context_compressor", None), "context_length", None)
+        identity = _join_tier(_identity_parts(agent, cc_len if isinstance(cc_len, int) and cc_len > 0 else None)[0])
+    except Exception:
+        return ()
+    head = identity + "\n\n" + PLUGIN_SECTIONS_START
+    end = prompt.find(PLUGIN_SECTIONS_END, len(head)) if identity and prompt.startswith(head) else -1
+    if end < 0:
+        return ()
+    framed = prompt[len(identity) + 2 : end + len(PLUGIN_SECTIONS_END)]
+    restored = []
+    for match in _PLUGIN_SECTION_FRAME_RE.finditer(framed):
+        content = framed[match.end() : match.end() + int(match.group("chars"))]
+        restored.append(RenderedPluginSystemPromptSection(id=match.group("id"), content=content,
+                                                          position="after_persona", plugin="persisted-prompt"))
+    return tuple(restored) if format_system_prompt_sections(restored) == framed else ()
+
+
 def restore_plugin_prompt_sections(agent: Any, prompt: str) -> None:
     """Seed a resumed agent's frozen snapshot from persisted prompt bytes."""
-    agent._plugin_system_prompt_sections_snapshot = _restore_plugin_prompt_sections(prompt)
+    agent._plugin_system_prompt_sections_snapshot = (_restore_persona_sections(agent, prompt)
+                                                     + _restore_plugin_prompt_sections(prompt))
 
 
 def _plugin_section_blocks(sections: tuple, position: str) -> list[str]:
@@ -741,6 +766,7 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     _ctx_len = _cc_len if isinstance(_cc_len, int) and _cc_len > 0 else None
     # ── Stable tier ────────────────────────────────────────────────
     stable_parts, _soul_loaded = _identity_parts(agent, _ctx_len)
+    stable_parts.extend(_plugin_section_blocks(_frozen_plugin_prompt_sections(agent), "after_persona"))
     # The skill_view() pointer dangles without skill tools OR without the
     # hermes-agent skill installed, so the variant is chosen after the skills
     # index is built; this slot holds its position.
