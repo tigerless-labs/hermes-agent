@@ -626,6 +626,10 @@ DEFAULT_CONFIG = {
         # cannot count, errors and timeouts keep the estimate. False keeps upstream's estimate.
         "provider_token_count": False,
         "provider_token_count_timeout_seconds": 2,
+        # provider_token_count_bound: True counts only when the request could reach a decision line: the last
+        # request's real size plus an upper bound (UTF-8 length plus framing) on each part added since stands in
+        # while it stays under the threshold, so decisions equal the exact count's. False counts every time.
+        "provider_token_count_bound": False,
         # tail_budget_real_tokens: a real-token cap on the verbatim tail a compaction keeps, converted through the
         # session's own real-to-estimate ratio from provider counts; null keeps upstream's chars/4 budget.
         # tail_tool_rounds: newest tool rounds the tail keeps whole (upstream 6). tail_demote_to_file: older long
