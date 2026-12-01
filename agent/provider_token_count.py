@@ -57,10 +57,9 @@ def counted_request_pressure(agent: Any, messages: list[dict[str, Any]], api_mes
     if timeout is None or counter is None:
         return None
     provider = importlib.import_module(counter)
-    fields = _bounded_request_fields(agent, provider, api_messages, tools_for_api)
+    fields, why = _bounded_request_fields(agent, provider, api_messages, tools_for_api)
     if _anchor_covers(messages, getattr(agent, "_usage_anchor", None)):
         return None
-    why = ""
     if fields is not None:
         bound = request_bound.bound_over(getattr(agent, "_request_bound_anchor", None), agent._request_bound_pending[0])
         line = request_bound.decision_line(agent)
@@ -86,19 +85,21 @@ def counted_request_pressure(agent: Any, messages: list[dict[str, Any]], api_mes
 
 
 def _bounded_request_fields(agent: Any, provider: Any, api_messages: list[dict[str, Any]],
-                            tools_for_api: Optional[list[dict[str, Any]]]) -> Optional[dict[str, Any]]:
-    """Build the request once and keep its shape pending for the real usage its response will carry."""
+                            tools_for_api: Optional[list[dict[str, Any]]]) -> tuple[Optional[dict[str, Any]], str]:
+    """Build the request once and keep its shape pending for the real usage its response will carry; without a
+    shape, why there is none, for the count's log line."""
     agent._request_bound_pending = None
     if not request_bound.enabled():
-        return None
+        return None, " (bound off)"
     try:
         fields = provider.request_fields(agent, api_messages, tools_for_api)
-        if fields is not None:
-            agent._request_bound_pending = (request_bound.shape_of(fields), api_messages, tools_for_api)
+        if fields is None:
+            return None, " (no request to shape)"
+        agent._request_bound_pending = (request_bound.shape_of(fields), api_messages, tools_for_api)
     except Exception as exc:
-        logger.debug("Request shape for the count bound unavailable (%s)", type(exc).__name__)
-        return None
-    return fields
+        logger.warning("Request shape for the count bound failed (%s: %s); counting", type(exc).__name__, exc)
+        return None, f" (no request shape: {type(exc).__name__})"
+    return fields, ""
 
 
 def anchor_request_usage(agent: Any, prompt_tokens: Any) -> None:

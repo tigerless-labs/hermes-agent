@@ -108,13 +108,19 @@ def _unseen_server_tool(part: Any) -> bool:
     from agent.anthropic_advisor import ADVISOR_TOOL_TYPE
 
     kind = part.get("type") if isinstance(part, dict) and "input_schema" not in part else None
-    return kind is not None and kind not in ("custom", ADVISOR_TOOL_TYPE)
+    return kind is not None and not _named(kind, {"custom", ADVISOR_TOOL_TYPE})
+
+
+def _named(kind: Any, names: frozenset | set) -> bool:
+    """Whether a block's ``type`` is one of ``names``; a schema's ``type`` may be a list or an object."""
+    return isinstance(kind, str) and kind in names
 
 
 def _fetched_by_provider(value: Any) -> bool:
     if isinstance(value, dict):
         source = value.get("source")
-        if value.get("type") in MEDIA_BLOCKS and not (isinstance(source, dict) and source.get("type") in INLINE_SOURCES):
+        source_kind = source.get("type") if isinstance(source, dict) else None
+        if _named(value.get("type"), MEDIA_BLOCKS) and not _named(source_kind, INLINE_SOURCES):
             return True
         return any(_fetched_by_provider(v) for v in value.values())
     if isinstance(value, list):

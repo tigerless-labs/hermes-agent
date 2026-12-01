@@ -325,3 +325,47 @@ def test_redteam_media_the_provider_fetches_still_leaves_no_bound():
         for block in ("image", "document"):
             fields = {"model": "m", "messages": [{"role": "user", "content": [{"type": block, "source": source}]}]}
             assert bound_over(None, shape_of(fields)) is None
+
+
+SCHEMA_TYPES = [["string", "null"], {"anyOf": [{"type": "string"}]}, "object"]
+
+
+@pytest.mark.parametrize("schema_type", SCHEMA_TYPES, ids=["list", "object", "string"])
+def test_a_tool_schema_whose_type_is_not_a_name_is_bounded(schema_type):
+    from agent.request_bound import bound_over, shape_of
+
+    tool = {"name": "airtable__analyze_table", "description": "分析表",
+            "input_schema": {"type": "object", "properties": {
+                "filter": {"type": schema_type}, "source": {"type": schema_type},
+                "content": [{"type": schema_type}]}}}
+    assert bound_over(None, shape_of({"model": "m", "tools": [tool],
+                                      "messages": [{"role": "user", "content": "hi"}]})) is not None
+
+
+def test_a_first_request_with_such_a_tool_is_not_counted(bounded):
+    tokenizer = Tokenizer()
+    conversation = Conversation(_agent(tokenizer), tokenizer)
+    conversation.tools.append({"type": "function", "function": {
+        "name": "airtable__analyze_table", "description": "分析表",
+        "parameters": {"type": "object", "properties": {"filter": {"type": ["string", "null"]}}}}})
+    figure = conversation.check()
+    assert tokenizer.calls == 0
+    assert conversation.exact() <= figure
+
+
+def test_every_count_line_says_why_the_request_was_counted(bounded, caplog, monkeypatch):
+    import logging
+
+    from agent import request_bound
+
+    caplog.set_level(logging.INFO, logger="agent.provider_token_count")
+    tokenizer = Tokenizer()
+    conversation = Conversation(_agent(tokenizer), tokenizer)
+    _big(conversation)
+    conversation.check()
+    monkeypatch.setattr(request_bound, "shape_of", lambda fields: (_ for _ in ()).throw(TypeError("unhashable")))
+    conversation.tool_round("一条结果", 2)
+    conversation.check()
+    counted = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Provider token count:")]
+    assert len(counted) == 2
+    assert "threshold)" in counted[0] and "(no request shape: TypeError)" in counted[1]
