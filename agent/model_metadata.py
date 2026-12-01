@@ -1651,6 +1651,19 @@ def _normalize_model_version(model: str) -> str:
     return model.replace(".", "-")
 
 
+# ``agent.context_length_lookup_once`` (fork, Lara): answers Anthropic gave this process, by (model, endpoint).
+_ANTHROPIC_CONTEXT_LENGTHS: Dict[tuple, int] = {}
+
+
+def _context_length_lookup_once() -> bool:
+    try:
+        from hermes_cli.config import load_config_readonly
+        section = load_config_readonly().get("agent")
+    except Exception:
+        return False
+    return isinstance(section, dict) and section.get("context_length_lookup_once") is True
+
+
 def _query_anthropic_context_length(model: str, base_url: str, api_key: Any) -> Optional[int]:
     """Anthropic /v1/models max_input_tokens; OAuth tokens (sk-ant-oat*) 401 and are skipped.
 
@@ -1659,6 +1672,18 @@ def _query_anthropic_context_length(model: str, base_url: str, api_key: Any) -> 
     """
     if not api_key or not isinstance(api_key, str) or api_key.startswith("sk-ant-oat"):
         return None
+    if not _context_length_lookup_once():
+        return _ask_anthropic_context_length(model, base_url, api_key)
+    seen = (model, base_url.rstrip("/").removesuffix("/v1"))
+    if seen not in _ANTHROPIC_CONTEXT_LENGTHS:
+        answer = _ask_anthropic_context_length(model, base_url, api_key)
+        if answer is None:
+            return None
+        _ANTHROPIC_CONTEXT_LENGTHS[seen] = answer
+    return _ANTHROPIC_CONTEXT_LENGTHS[seen]
+
+
+def _ask_anthropic_context_length(model: str, base_url: str, api_key: str) -> Optional[int]:
     try:
         base = base_url.rstrip("/").removesuffix("/v1")
         headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}

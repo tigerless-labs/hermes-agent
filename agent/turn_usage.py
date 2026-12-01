@@ -143,6 +143,8 @@ def record_response_usage(
     )
     if _new_anchor is not None:
         set_usage_anchor(agent, _new_anchor, turn_base=api_call_count == 1)
+    from agent.provider_token_count import anchor_request_usage  # Lara fork: compression.provider_token_count_bound
+    anchor_request_usage(agent, context_prompt_tokens or aggregator_usage.prompt_tokens)
     _compression_threshold = int(getattr(compressor, "threshold_tokens", 0) or 0)
     if _loop_mod()._should_rearm_compression_budget(
         compression_attempts, completed_compaction_pending=_completed_compaction_pending,

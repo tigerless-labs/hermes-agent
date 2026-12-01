@@ -80,6 +80,9 @@ DEFAULT_CONFIG = {
         # separators, CamelCase, a _tool suffix, <platform>.<tool>), never to the nearest different tool.
         # True keeps upstream's fuzzy match.
         "tool_name_fuzzy_repair": True,
+        # context_length_lookup_once: True keeps the first answer Anthropic's /v1/models gave for a model at an
+        # endpoint for the rest of the process; a lookup without an answer is asked again. False asks every time.
+        "context_length_lookup_once": False,
         # Optional one-time model-visible checkpoint warning before a finite turn cap is exhausted.
         # null = off; set a ratio strictly between 0 and 1 (for example, 0.75).
         "budget_warning_ratio": None,
@@ -632,6 +635,10 @@ DEFAULT_CONFIG = {
         # cannot count, errors and timeouts keep the estimate. False keeps upstream's estimate.
         "provider_token_count": False,
         "provider_token_count_timeout_seconds": 2,
+        # provider_token_count_bound: True counts only when the request could reach a decision line: the last
+        # request's real size plus an upper bound (UTF-8 length plus framing) on each part added since stands in
+        # while it stays under the threshold, so decisions equal the exact count's. False counts every time.
+        "provider_token_count_bound": False,
         # tail_budget_real_tokens: a real-token cap on the verbatim tail a compaction keeps, converted through the
         # session's own real-to-estimate ratio from provider counts; null keeps upstream's chars/4 budget.
         # tail_tool_rounds: newest tool rounds the tail keeps whole (upstream 6). tail_demote_to_file: older long
@@ -2350,6 +2357,10 @@ DEFAULT_CONFIG = {
         # the person who started the work, or as no one when the work names nobody. Upstream reuses the origin whole,
         # so in a shared thread every wake ran as the thread's opener. False keeps upstream's behaviour.
         "wake_as_starter": False,
+        # True: a session for a key that had no route writes only its own routing row (the single-row upsert the
+        # per-turn path uses); the sessions.json mirror gets it at the next whole-index write. Resets, heals and
+        # recoveries keep the full rewrite. False rewrites the whole index for every new session, as upstream.
+        "new_session_row_only": False,
         "api_server": {  # OpenAI-compatible API server platform (gateway/platforms/api_server.py).
             # Max concurrent agent runs. Requests to /v1/chat/completions, /v1/responses, and
             # /v1/runs beyond this get HTTP 429 + Retry-After, bounding CPU/memory/LLM-quota

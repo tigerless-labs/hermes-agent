@@ -101,6 +101,9 @@ class SessionSource:
     # Wire-invisible: the adapter's verdict that this conversation is a group chat (Slack ``group_chat_flag``);
     # None when the adapter gave none. Bound per turn as HERMES_SESSION_GROUP_CHAT.
     group_chat: Optional[bool] = field(default=None, compare=False)
+    # Wire-invisible: an opaque proof the events socket's sender gave for the triggering event (fork, Lara). Never
+    # serialized or shown; bound per turn as HERMES_SESSION_EVENT_PROOF.
+    event_proof: Optional[str] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # Mirror scope_id/guild_id onto each other (scope_id wins) so readers of EITHER agree.
@@ -801,6 +804,13 @@ class AsyncSessionStore:
         return _offloaded
 
 
+def _new_session_row_only() -> bool:
+    """``gateway.new_session_row_only`` (fork, Lara): a key that had no route gets its row through the single-row
+    upsert instead of a rewrite of the whole routing index; the sessions.json mirror catches up at the next one."""
+    from gateway.run import _load_gateway_config
+    return (_load_gateway_config().get("gateway") or {}).get("new_session_row_only") is True
+
+
 class SessionStore(
     SessionPersistenceMixin, SessionRecoveryMixin, SessionLifecycleMixin, SessionTranscriptMixin,
     SessionPromptPinMixin,
@@ -984,7 +994,9 @@ class SessionStore(
                 decision, session_key, source, now, force_new, observed
             )
         if decision.needs_save:
-            if decision.metadata_only_save:
+            if decision.metadata_only_save or (
+                    create_kwargs is not None and observed is None and decision.prev_session_id is None
+                    and _new_session_row_only()):
                 self._save_entry(session_key)
             else:
                 self._save_entries()

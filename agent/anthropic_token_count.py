@@ -15,8 +15,14 @@ COUNTED_FIELDS = ("model", "system", "messages", "tools", "tool_choice", "thinki
 
 def count_request_tokens(agent: Any, api_messages: list[dict[str, Any]], tools_for_api: Optional[list[dict[str, Any]]],
                          *, timeout: float) -> Optional[int]:
-    client = getattr(agent, "_anthropic_client", None)
-    if client is None:
+    fields = request_fields(agent, api_messages, tools_for_api)
+    return None if fields is None else count_fields(agent, fields, timeout=timeout)
+
+
+def request_fields(agent: Any, api_messages: list[dict[str, Any]],
+                   tools_for_api: Optional[list[dict[str, Any]]]) -> Optional[dict[str, Any]]:
+    """The fields of the request the count endpoint would read, built as the main call builds them."""
+    if getattr(agent, "_anthropic_client", None) is None:
         return None
     from agent.responses_tool_search import plain_tools
 
@@ -37,5 +43,8 @@ def count_request_tokens(agent: Any, api_messages: list[dict[str, Any]], tools_f
     apply_advisor(request, model=agent.model, base_url=getattr(agent, "_anthropic_base_url", None),
                   is_oauth=bool(agent._is_anthropic_oauth), tool=advisor_tool(config), nudge_turn=nudge_turn(config),
                   delegated=getattr(agent, "_delegate_depth", 0) > 0)
-    fields = {key: request[key] for key in COUNTED_FIELDS if request.get(key) is not None}
-    return client.messages.count_tokens(**fields, timeout=timeout).input_tokens
+    return {key: request[key] for key in COUNTED_FIELDS if request.get(key) is not None}
+
+
+def count_fields(agent: Any, fields: dict[str, Any], *, timeout: float) -> Optional[int]:
+    return agent._anthropic_client.messages.count_tokens(**fields, timeout=timeout).input_tokens
