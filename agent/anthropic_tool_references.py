@@ -5,15 +5,16 @@ Off (the default), deferred tools load plainly: once a search loads one, its def
 which changes the very front of the prompt and rewrites the whole cache on every load. On, the tool array keeps the
 search tool and the tools loaded up front; every tool a search in history loaded follows, marked ``defer_loading``
 (outside the cached prefix until referenced), with the definition that search returned first. The search's
-``tool_result`` names what it loaded with ``tool_reference`` blocks, which the API expands, and carries the rest of
-the search's answer as text, so the history holds no second copy of the definitions. Claude Code OAuth requests,
+``tool_result`` holds only ``tool_reference`` blocks naming what it loaded, which the API expands (it rejects a result
+that mixes them with other content); the rest of the search's answer follows as a text block in the same message, so
+the history holds no second copy of the definitions. Claude Code OAuth requests,
 whose tool names are rewritten, keep the plain loading.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from agent.anthropic_message_convert import _normalize_tool_input_schema
 from agent.responses_tool_search import DEFER_MARK, ToolWire, _definitions_in, _text_of
@@ -38,8 +39,15 @@ def apply(kwargs: Dict[str, Any], tools: Optional[Iterable[Any]], api_messages: 
         return
     kwargs["tools"] = list(kwargs.get("tools") or []) + [_deferred(wire, definition) for definition in loaded]
     names = {definition["name"] for definition in loaded}
-    for result in _search_results(kwargs.get("messages") or [], wire.search):
-        result["content"] = _referencing(result.get("content"), names)
+    for message, result in list(_search_results(kwargs.get("messages") or [], wire.search)):
+        named = [definition["name"] for definition in _definitions_in(result.get("content"))
+                 if definition.get("name") in names]
+        if not named:
+            continue
+        rest = _rest_of(result.get("content"))
+        result["content"] = [{"type": REFERENCE, "tool_name": name} for name in dict.fromkeys(named)]
+        if rest:
+            message["content"].append({"type": "text", "text": rest})
 
 
 def _deferred(wire: ToolWire, definition: Dict[str, Any]) -> Dict[str, Any]:
@@ -50,7 +58,7 @@ def _deferred(wire: ToolWire, definition: Dict[str, Any]) -> Dict[str, Any]:
             DEFER_MARK: True}
 
 
-def _search_results(messages: List[Dict[str, Any]], search: Optional[str]) -> Iterable[Dict[str, Any]]:
+def _search_results(messages: List[Dict[str, Any]], search: Optional[str]) -> Iterable[Tuple[Dict[str, Any], Dict[str, Any]]]:
     calls: set = set()
     for message in messages:
         for block in message.get("content") if isinstance(message.get("content"), list) else []:
@@ -59,17 +67,9 @@ def _search_results(messages: List[Dict[str, Any]], search: Optional[str]) -> It
             if block.get("type") == "tool_use" and block.get("name") == search:
                 calls.add(block.get("id"))
             elif block.get("type") == "tool_result" and block.get("tool_use_id") in calls:
-                yield block
+                yield message, block
 
 
-def _referencing(content: Any, names: set) -> Any:
-    named = [definition["name"] for definition in _definitions_in(content) if definition.get("name") in names]
-    if not named:
-        return content
-    answer = json.loads(_text_of(content))
-    rest = {key: value for key, value in answer.items() if key != "tools"}
-    blocks: List[Dict[str, Any]] = [{"type": REFERENCE, "tool_name": name} for name in dict.fromkeys(named)]
-    if rest:
-        blocks.append({"type": "text", "text": json.dumps(rest, ensure_ascii=False)})
-    return blocks
-
+def _rest_of(content: Any) -> str:
+    rest = {key: value for key, value in json.loads(_text_of(content)).items() if key != "tools"}
+    return json.dumps(rest, ensure_ascii=False) if rest else ""
