@@ -1169,6 +1169,8 @@ class SlackAdapter(BasePlatformAdapter):
         # never reached the session. Keys follow the thread session-key scoping. See #63530.
         self._thread_rehydration_checked: set = set()
         self._reacting_message_ids: set = set()
+        # cue_writes_in_background (fork, Lara): an in-flight 👀 per message marker, awaited before its swap.
+        self._eyes_in_flight: dict = {}
         # Active Assistant statuses by (team_id, channel_id, thread_ts) so cleanup
         # can't clear an overlapping Slack Connect workspace; evicted oldest-thread-first.
         self._active_status_threads: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -3615,6 +3617,17 @@ class SlackAdapter(BasePlatformAdapter):
         self, channel: str, timestamp: str, emoji: str, team_id: str = "") -> bool:
         return await self._react(channel, timestamp, emoji, team_id, remove=True)
 
+    async def _cue_write(self, write: Any) -> Optional[asyncio.Task]:
+        """Await a best-effort Slack cue (thread title, 👀) as upstream does; with ``extra.cue_writes_in_background``
+        send it as tracked background work instead and return its task, so the turn is not held up by it."""
+        if not self._extra_flag("cue_writes_in_background"):
+            await write
+            return None
+        task = asyncio.create_task(write)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
     def _reactions_enabled(self) -> bool:
         """Whether message reactions are enabled (scoped ``SLACK_REACTIONS`` → ``extra.reactions`` → on)."""
         configured = _extra_or_secret(self.config.extra, "reactions", "SLACK_REACTIONS", "true")
@@ -3639,10 +3652,13 @@ class SlackAdapter(BasePlatformAdapter):
         target = self._reacting_target(event)
         if target is None:
             return
-        ts, team_id, _marker = target
+        ts, team_id, marker = target
         channel_id = getattr(event.source, "chat_id", None)
         if channel_id:
-            await self._react(channel_id, ts, "eyes", team_id, remove=False)
+            adding = await self._cue_write(self._react(channel_id, ts, "eyes", team_id, remove=False))
+            if adding is not None:
+                self._eyes_in_flight = {m: t for m, t in self._eyes_in_flight.items() if m in self._reacting_message_ids}
+                self._eyes_in_flight[marker] = adding
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Swap the in-progress reaction for a final success/failure reaction."""
@@ -3651,6 +3667,9 @@ class SlackAdapter(BasePlatformAdapter):
             return
         ts, team_id, marker = target
         self._reacting_message_ids.discard(marker)
+        adding = self._eyes_in_flight.pop(marker, None)
+        if adding is not None:
+            await asyncio.wait([adding])
         channel_id = getattr(event.source, "chat_id", None)
         if not channel_id:
             return
@@ -5116,8 +5135,8 @@ class SlackAdapter(BasePlatformAdapter):
         channel_name = await self._resolve_channel_name(channel_id, team_id=team_id)
         # Best-effort: title the DM thread from the prompt for Slack's AI Agent Messages tab.
         if is_dm and thread_ts and msg_type != MessageType.COMMAND:
-            await self._set_assistant_thread_title(
-                channel_id, thread_ts, original_text or text, team_id=team_id)
+            await self._cue_write(self._set_assistant_thread_title(
+                channel_id, thread_ts, original_text or text, team_id=team_id))
         source = self.build_source(
             chat_id=channel_id,
             chat_name=channel_name,
