@@ -23,6 +23,7 @@ from typing import Any, Optional
 PART_FRAMING_TOKENS = 16
 REQUEST_UNSEEN_TOKENS = 2048
 INLINE_SOURCES = frozenset({"base64", "text", "content"})
+MEDIA_BLOCKS = frozenset({"image", "document"})
 SHAPED_FIELDS = ("system", "tools", "messages")
 
 
@@ -58,7 +59,7 @@ def shape_of(fields: dict[str, Any]) -> RequestShape:
             canonical = _plain(_without_cache_marks(item))
             key = _digest(kind, canonical)
             parts[key] += 1
-            bounds[key] = _token_bound(canonical)
+            bounds[key] = None if kind == "tool" and _unseen_server_tool(canonical) else _token_bound(canonical)
     return RequestShape(settings, parts, bounds)
 
 
@@ -98,7 +99,7 @@ def _plain(part: Any) -> Any:
 
 
 def _token_bound(part: Any) -> Optional[int]:
-    if _fetched_by_provider(part) or _unseen_server_tool(part):
+    if _fetched_by_provider(part):
         return None
     return len(json.dumps(part, ensure_ascii=False, default=str).encode("utf-8", "replace")) + PART_FRAMING_TOKENS
 
@@ -113,7 +114,7 @@ def _unseen_server_tool(part: Any) -> bool:
 def _fetched_by_provider(value: Any) -> bool:
     if isinstance(value, dict):
         source = value.get("source")
-        if isinstance(source, dict) and source.get("type") not in INLINE_SOURCES:
+        if value.get("type") in MEDIA_BLOCKS and not (isinstance(source, dict) and source.get("type") in INLINE_SOURCES):
             return True
         return any(_fetched_by_provider(v) for v in value.values())
     if isinstance(value, list):

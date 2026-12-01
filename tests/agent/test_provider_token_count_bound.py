@@ -298,3 +298,30 @@ def test_redteam_a_count_that_fails_near_the_line_keeps_the_estimate(bounded):
     conversation = Conversation(agent, tokenizer)
     _big(conversation)
     assert conversation.check() is None
+
+
+def test_with_no_anchor_lara_s_request_shape_is_bounded():
+    """System prompt as cache-marked text blocks, a tool whose schema has a parameter named ``source``, the advisor."""
+    from agent.request_bound import bound_over, shape_of
+
+    fields = {
+        "model": "claude-haiku-5-5",
+        "system": [{"type": "text", "text": "你是 Lara。" * 200, "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                   {"type": "text", "text": "公司的平台经中枢调用。"}],
+        "tools": [{"name": "customer_service__add_source", "description": "加一个知识来源",
+                   "input_schema": {"type": "object", "properties": {"source": {"type": "string"},
+                                                                     "kind": {"type": "string"}}}},
+                  {"type": "advisor_20260301", "name": "advisor", "model": "claude-sonnet-5-5", "max_uses": 2}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi",
+                                                   "cache_control": {"type": "ephemeral"}}]}],
+    }
+    assert bound_over(None, shape_of(fields)) is not None
+
+
+def test_redteam_media_the_provider_fetches_still_leaves_no_bound():
+    from agent.request_bound import bound_over, shape_of
+
+    for source in ({"type": "url", "url": "https://files.example/a.pdf"}, {"type": "file", "file_id": "file_1"}):
+        for block in ("image", "document"):
+            fields = {"model": "m", "messages": [{"role": "user", "content": [{"type": block, "source": source}]}]}
+            assert bound_over(None, shape_of(fields)) is None
