@@ -60,11 +60,14 @@ def counted_request_pressure(agent: Any, messages: list[dict[str, Any]], api_mes
     fields = _bounded_request_fields(agent, provider, api_messages, tools_for_api)
     if _anchor_covers(messages, getattr(agent, "_usage_anchor", None)):
         return None
+    why = ""
     if fields is not None:
         bound = request_bound.bound_over(getattr(agent, "_request_bound_anchor", None), agent._request_bound_pending[0])
-        if bound is not None and bound < request_bound.decision_line(agent):
-            logger.debug("Provider token count skipped: at most %d tokens, under every decision line", bound)
+        line = request_bound.decision_line(agent)
+        if bound is not None and bound < line:
+            logger.info("Provider token count skipped: at most %d tokens, under the %d threshold", bound, line)
             return bound
+        why = " (no bound)" if bound is None else f" (bound {bound} reaches the {line} threshold)"
     started = time.monotonic()
     try:
         counted = (provider.count_fields(agent, fields, timeout=timeout) if fields is not None else
@@ -74,7 +77,7 @@ def counted_request_pressure(agent: Any, messages: list[dict[str, Any]], api_mes
         return None
     counted = _positive_count(counted)
     if counted is not None:
-        logger.info("Provider token count: %d tokens in %.0f ms", counted, (time.monotonic() - started) * 1000)
+        logger.info("Provider token count: %d tokens in %.0f ms%s", counted, (time.monotonic() - started) * 1000, why)
         from agent.compaction_tail import record_provider_count
         record_provider_count(agent, counted, api_messages, tools_for_api)
         if fields is not None:

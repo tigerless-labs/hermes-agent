@@ -109,9 +109,24 @@ class Conversation:
             {"role": "tool", "tool_call_id": f"call_{call}", "content": result}]
 
 
-def test_a_request_never_anchored_is_counted(bounded):
+def _big(conversation: Conversation, seed: int = 1) -> None:
+    """A tool round whose bytes alone reach the threshold while its tokens stay well under it."""
+    conversation.tool_round(_search_result(random.Random(seed), THRESHOLD), 900 + seed)
+    assert conversation.exact() < THRESHOLD // 2
+
+
+def test_with_no_anchor_the_whole_request_is_bounded_and_stands_in_far_under_the_threshold(bounded):
     tokenizer = Tokenizer()
     conversation = Conversation(_agent(tokenizer), tokenizer)
+    figure = conversation.check()
+    assert tokenizer.calls == 0
+    assert conversation.exact() <= figure < THRESHOLD
+
+
+def test_with_no_anchor_a_whole_request_bound_that_could_reach_the_threshold_is_counted(bounded):
+    tokenizer = Tokenizer()
+    conversation = Conversation(_agent(tokenizer), tokenizer)
+    _big(conversation)
     assert conversation.check() == conversation.exact()
     assert tokenizer.calls == 1
 
@@ -119,6 +134,7 @@ def test_a_request_never_anchored_is_counted(bounded):
 def test_far_under_the_threshold_the_bound_stands_in_and_is_never_under_the_exact_count(bounded):
     tokenizer = Tokenizer()
     conversation = Conversation(_agent(tokenizer), tokenizer)
+    _big(conversation)
     conversation.check()
     conversation.answer()
     conversation.tool_round("第一条：阈值放在八万五千之下。" * 20, 1)
@@ -132,11 +148,17 @@ def test_a_bound_that_could_reach_the_threshold_is_replaced_by_the_count(bounded
     conversation = Conversation(_agent(tokenizer), tokenizer)
     conversation.check()
     conversation.answer()
-    conversation.tool_round(_search_result(random.Random(1), THRESHOLD), 1)
+    _big(conversation)
     assert conversation.check() == conversation.exact()
-    assert tokenizer.calls == 2
+    assert tokenizer.calls == 1
 
 
+def test_a_message_whose_cache_mark_moved_is_not_new(bounded):
+    from agent.request_bound import shape_of
+
+    marked = {"role": "user", "content": [{"type": "text", "text": "hi" * 500, "cache_control": {"type": "ephemeral"}}]}
+    plain = {"role": "user", "content": "hi" * 500}
+    assert shape_of({"model": "m", "messages": [marked]}).parts == shape_of({"model": "m", "messages": [plain]}).parts
 @pytest.mark.parametrize("seed", range(6))
 def test_every_pressure_decision_equals_the_exact_count_s_and_far_fewer_counts_are_made(bounded, seed):
     rng = random.Random(seed)
@@ -172,22 +194,23 @@ def test_without_the_bound_every_request_after_new_content_is_counted_as_before(
     assert tokenizer.calls == 3
 
 
-def test_until_the_summariser_is_probed_its_line_counts_too(bounded):
+def test_a_bound_past_the_summariser_s_probe_size_still_stands_in_under_the_threshold(bounded):
     from agent.model_metadata import MINIMUM_CONTEXT_LENGTH
 
     tokenizer = Tokenizer()
     agent = _agent(tokenizer, feasibility_checked=False)
-    agent.context_compressor.threshold_tokens = MINIMUM_CONTEXT_LENGTH * 2
+    agent.context_compressor.threshold_tokens = MINIMUM_CONTEXT_LENGTH * 4
     conversation = Conversation(agent, tokenizer)
-    conversation.check()
-    conversation.answer()
     conversation.tool_round(_search_result(random.Random(2), MINIMUM_CONTEXT_LENGTH), 1)
-    assert conversation.check() == conversation.exact() and tokenizer.calls == 2
+    figure = conversation.check()
+    assert tokenizer.calls == 0
+    assert conversation.exact() < MINIMUM_CONTEXT_LENGTH <= figure < agent.context_compressor.threshold_tokens
 
 
 def test_a_count_anchors_the_request_like_real_usage(bounded):
     tokenizer = Tokenizer()
     conversation = Conversation(_agent(tokenizer), tokenizer)
+    _big(conversation)
     conversation.check()
     conversation.tool_round("一条结果", 1)
     conversation.check()
@@ -203,63 +226,75 @@ def test_real_usage_still_feeds_the_tail_calibration(bounded):
     assert agent.context_compressor._provider_count_last[0] == conversation.exact()
 
 
-def test_redteam_another_model_leaves_no_bound(bounded):
-    tokenizer = Tokenizer()
+def _anchored_big(tokenizer: Tokenizer):
     agent = _agent(tokenizer)
     conversation = Conversation(agent, tokenizer)
+    _big(conversation)
     conversation.check()
     conversation.answer()
-    agent.model = "claude-sonnet-5-5"
     conversation.tool_round("一条结果", 1)
+    return agent, conversation
+
+
+def test_redteam_another_model_does_not_borrow_the_anchor(bounded):
+    tokenizer = Tokenizer()
+    agent, conversation = _anchored_big(tokenizer)
+    agent.model = "claude-sonnet-5-5"
     assert conversation.check() == conversation.exact() and tokenizer.calls == 2
 
 
-def test_redteam_other_settings_leave_no_bound(bounded):
+def test_redteam_other_settings_do_not_borrow_the_anchor(bounded):
     tokenizer = Tokenizer()
-    agent = _agent(tokenizer)
-    conversation = Conversation(agent, tokenizer)
-    conversation.check()
-    conversation.answer()
+    agent, conversation = _anchored_big(tokenizer)
     agent.reasoning_config = {"enabled": True, "effort": "high"}
-    conversation.tool_round("一条结果", 1)
     conversation.check()
     assert tokenizer.calls == 2
+
+
+def test_the_same_model_and_settings_do_borrow_it(bounded):
+    tokenizer = Tokenizer()
+    _, conversation = _anchored_big(tokenizer)
+    conversation.check()
+    assert tokenizer.calls == 1
 
 
 def test_redteam_a_part_the_provider_fetches_itself_leaves_no_bound(bounded):
     tokenizer = Tokenizer()
     conversation = Conversation(_agent(tokenizer), tokenizer)
-    conversation.check()
-    conversation.answer()
     conversation.messages.append({"role": "user", "content": [
         {"type": "text", "text": "看这张图"},
         {"type": "image_url", "image_url": {"url": "https://files.example/huge.png"}}]})
     conversation.check()
-    assert tokenizer.calls == 2
+    assert tokenizer.calls == 1
+
+
+def test_redteam_a_server_tool_other_than_the_advisor_leaves_no_bound():
+    from agent.request_bound import bound_over, shape_of
+
+    base = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    advisor = {"type": "advisor_20260301", "name": "advisor", "model": "claude-sonnet-5-5"}
+    searcher = {"type": "web_search_20250305", "name": "web_search"}
+    custom = {"name": "t", "input_schema": {"type": "object", "properties": {}}}
+    assert bound_over(None, shape_of({**base, "tools": [custom, advisor]})) is not None
+    assert bound_over(None, shape_of({**base, "tools": [custom, searcher]})) is None
 
 
 def test_redteam_a_response_without_usage_leaves_no_anchor(bounded):
     tokenizer = Tokenizer()
     conversation = Conversation(_agent(tokenizer), tokenizer)
-    conversation.agent._request_bound_anchor = None
     conversation.check()
     anchor_request_usage(conversation.agent, None)
-    conversation.agent._request_bound_anchor = None
-    conversation.tool_round("一条结果", 1)
-    conversation.check()
-    assert tokenizer.calls == 2
+    assert getattr(conversation.agent, "_request_bound_anchor", None) is None
 
 
 def test_redteam_a_count_that_fails_near_the_line_keeps_the_estimate(bounded):
     tokenizer = Tokenizer()
     agent = _agent(tokenizer)
-    conversation = Conversation(agent, tokenizer)
-    conversation.check()
-    conversation.answer()
 
     def refuse(**_fields):
         raise TimeoutError
 
     agent._anthropic_client = SimpleNamespace(messages=SimpleNamespace(count_tokens=refuse))
-    conversation.tool_round(_search_result(random.Random(3), THRESHOLD), 1)
+    conversation = Conversation(agent, tokenizer)
+    _big(conversation)
     assert conversation.check() is None
