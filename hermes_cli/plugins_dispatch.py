@@ -67,7 +67,8 @@ def _policy_error_block_directive(hook_name: str, cb: Callable, exc: BaseExcepti
             "message": f"{hook_name} plugin callback {callback_name} raised {type(exc).__name__}: {str(exc)[:200]}"}
 
 # System-prompt sections are tightly bounded: they become high-trust prompt bytes charged every turn.
-SYSTEM_PROMPT_SECTION_POSITIONS = frozenset({"after_memory"})
+# Lara fork: "after_persona" sits right after the identity, in the stable prefix sessions share.
+SYSTEM_PROMPT_SECTION_POSITIONS = frozenset({"after_memory", "after_persona"})
 DEFAULT_SYSTEM_PROMPT_SECTION_MAX_CHARS = 4_000
 MAX_SYSTEM_PROMPT_SECTION_CHARS = 4_000
 MAX_SYSTEM_PROMPT_SECTIONS = 32
