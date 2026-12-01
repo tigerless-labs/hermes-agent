@@ -2337,6 +2337,10 @@ DEFAULT_CONFIG = {
         # the person who started the work, or as no one when the work names nobody. Upstream reuses the origin whole,
         # so in a shared thread every wake ran as the thread's opener. False keeps upstream's behaviour.
         "wake_as_starter": False,
+        # True: a session for a key that had no route writes only its own routing row (the single-row upsert the
+        # per-turn path uses); the sessions.json mirror gets it at the next whole-index write. Resets, heals and
+        # recoveries keep the full rewrite. False rewrites the whole index for every new session, as upstream.
+        "new_session_row_only": False,
         "api_server": {  # OpenAI-compatible API server platform (gateway/platforms/api_server.py).
             # Max concurrent agent runs. Requests to /v1/chat/completions, /v1/responses, and
             # /v1/runs beyond this get HTTP 429 + Retry-After, bounding CPU/memory/LLM-quota

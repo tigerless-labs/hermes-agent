@@ -804,6 +804,13 @@ class AsyncSessionStore:
         return _offloaded
 
 
+def _new_session_row_only() -> bool:
+    """``gateway.new_session_row_only`` (fork, Lara): a key that had no route gets its row through the single-row
+    upsert instead of a rewrite of the whole routing index; the sessions.json mirror catches up at the next one."""
+    from gateway.run import _load_gateway_config
+    return (_load_gateway_config().get("gateway") or {}).get("new_session_row_only") is True
+
+
 class SessionStore(
     SessionPersistenceMixin, SessionRecoveryMixin, SessionLifecycleMixin, SessionTranscriptMixin,
     SessionPromptPinMixin,
@@ -987,7 +994,9 @@ class SessionStore(
                 decision, session_key, source, now, force_new, observed
             )
         if decision.needs_save:
-            if decision.metadata_only_save:
+            if decision.metadata_only_save or (
+                    create_kwargs is not None and observed is None and decision.prev_session_id is None
+                    and _new_session_row_only()):
                 self._save_entry(session_key)
             else:
                 self._save_entries()
