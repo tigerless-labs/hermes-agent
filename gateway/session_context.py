@@ -48,6 +48,11 @@ _SESSION_VARS = (
     "HERMES_CRON_SESSION", "HERMES_SESSION_PARENT_CHAT_ID", "HERMES_SESSION_GROUP_CHAT",
 ))
 
+# Opaque proof of the turn's triggering event (fork, Lara): readable through ``get_session_env`` only, never from
+# ``os.environ`` and never bridged into a subprocess (it is not in ``_VAR_MAP``).
+_SESSION_EVENT_PROOF = ContextVar("HERMES_SESSION_EVENT_PROOF", default=_UNSET)
+_TURN_ONLY_VARS = {_SESSION_EVENT_PROOF.name: _SESSION_EVENT_PROOF}
+
 # Whether this channel can route an ASYNC completion back AFTER the turn ends (see
 # ``async_delivery_supported()``).  _UNSET => supported (CLI, contextvar-unaware paths); stateless
 # adapters (API server, Kanban workers) opt OUT via ``supports_async_delivery = False`` at bind.
@@ -161,7 +166,7 @@ def set_session_vars(
     message_id: str = "", profile: str = "", browser_control_principal: str = "",
     browser_control_transport_family: str = "", cwd: str = "", async_delivery: bool = True,
     ui_session_id: str = "", cron_session: Any = _UNSET, parent_chat_id: str = "",
-    session_history_delivery: str | None = None, group_chat: str = "",
+    session_history_delivery: str | None = None, group_chat: str = "", event_proof: str = "",
 ) -> list:
     """Set all session context variables and return reset tokens.  Call
     ``clear_session_vars(tokens)`` in a ``finally``; not nestable, clearing resets every var
@@ -183,6 +188,7 @@ def set_session_vars(
     tokens = [var.set(value) for var, value in zip(_SESSION_VARS, values)]
     tokens.append(_SESSION_ASYNC_DELIVERY.set(bool(async_delivery)))
     tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET if session_history_delivery is None else session_history_delivery))
+    tokens.append(_SESSION_EVENT_PROOF.set(event_proof))
     _runtime_cwd("set_session_cwd", cwd)
     return tokens
 
@@ -197,6 +203,7 @@ def clear_session_vars(tokens: list) -> None:
         var.set("")
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
+    _SESSION_EVENT_PROOF.set("")
     _runtime_cwd("clear_session_cwd")
 
 
@@ -210,12 +217,15 @@ def reset_session_vars() -> None:
         var.set(_UNSET)
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
+    _SESSION_EVENT_PROOF.set(_UNSET)
     _runtime_cwd("clear_session_cwd")
 
 
 def get_session_env(name: str, default: str = "") -> str:
     """Read a session var by legacy ``HERMES_SESSION_*`` name; drop-in for os.getenv.  The
     ContextVar wins if ever set here (even to ``""``); else ``os.environ``; else *default*."""
+    if (turn_only := _TURN_ONLY_VARS.get(name)) is not None:
+        return value if (value := turn_only.get()) is not _UNSET else default
     var = _VAR_MAP.get(name)
     if var is not None and (value := var.get()) is not _UNSET:
         return value

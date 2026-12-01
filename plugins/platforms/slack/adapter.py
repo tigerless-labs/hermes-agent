@@ -72,9 +72,9 @@ try:
 except ImportError:  # pragma: no cover - plugin loaded outside package context
     from inbound_markdown import slack_mrkdwn_to_markdown  # type: ignore
 try:
-    from .events_socket import SlackEventsSocket
+    from .events_socket import EVENT_PROOF_BODY_KEY, SlackEventsSocket
 except ImportError:  # pragma: no cover - plugin loaded outside package context
-    from events_socket import SlackEventsSocket  # type: ignore
+    from events_socket import EVENT_PROOF_BODY_KEY, SlackEventsSocket  # type: ignore
 
 
 logger = logging.getLogger(__name__)
@@ -415,6 +415,12 @@ def _collect_slack_block_mentions(blocks: list) -> list:
     except Exception:  # pragma: no cover - defensive, never break gating
         return []
     return mentions
+
+
+def _event_proof_of(payload: Optional[dict]) -> Optional[str]:
+    """The events socket's proof for this payload (fork, Lara); None when it carried none."""
+    proof = payload.get(EVENT_PROOF_BODY_KEY) if isinstance(payload, dict) else None
+    return proof if isinstance(proof, str) and proof else None
 
 
 def _slack_mention_detection_text(event: dict) -> str:
@@ -5074,6 +5080,7 @@ class SlackAdapter(BasePlatformAdapter):
                 judged=is_thread_reply and not is_one_to_one_dm, channel_id=channel_id,
                 thread_ts=event_thread_ts, team_id=team_id, user_id=user_id, text=routing_text,
                 bot_uid=bot_uid))
+        msg_event.source.event_proof = _event_proof_of(payload)
         if self._slack_group_chat_flag():
             msg_event.source.group_chat = await self._is_group_chat(
                 is_one_to_one_dm=is_one_to_one_dm, is_dm=is_dm, channel_id=channel_id, team_id=team_id,
