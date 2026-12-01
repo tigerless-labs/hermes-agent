@@ -80,6 +80,9 @@ DEFAULT_CONFIG = {
         # separators, CamelCase, a _tool suffix, <platform>.<tool>), never to the nearest different tool.
         # True keeps upstream's fuzzy match.
         "tool_name_fuzzy_repair": True,
+        # context_length_lookup_once: True keeps the first answer Anthropic's /v1/models gave for a model at an
+        # endpoint for the rest of the process; a lookup without an answer is asked again. False asks every time.
+        "context_length_lookup_once": False,
         # Optional one-time model-visible checkpoint warning before a finite turn cap is exhausted.
         # null = off; set a ratio strictly between 0 and 1 (for example, 0.75).
         "budget_warning_ratio": None,
