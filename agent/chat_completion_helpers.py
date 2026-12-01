@@ -1534,15 +1534,22 @@ def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | 
     reasoning_config = _reasoning_config_for_wire(agent)
     if tools_for_api is None:
         tools_for_api = agent.tools
+    marked_tools, referencing = tools_for_api, False
     if agent.api_mode != "codex_responses":
-        # Only the Responses transport declares deferred tools natively; elsewhere they load plainly.
+        # Only the Responses transport declares deferred tools natively; elsewhere they load plainly,
+        # except Anthropic with tools.anthropic_tool_references on (agent/anthropic_tool_references.py).
+        from agent import anthropic_tool_references
         from agent.responses_tool_search import plain_tools
-        tools_for_api = plain_tools(tools_for_api, api_messages)
+        referencing = agent.api_mode == "anthropic_messages" and anthropic_tool_references.applies(agent)
+        tools_for_api = plain_tools(tools_for_api, [] if referencing else api_messages)
     # The one place request_overrides are consumed: static /fast values are already pinned
     # in agent.request_overrides; auto/cold windows layer the fast override per request.
     request_overrides = effective_request_overrides(agent)
     if agent.api_mode == "anthropic_messages":
-        return _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config, request_overrides)
+        anthropic_kwargs = _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config, request_overrides)
+        if referencing:
+            anthropic_tool_references.apply(anthropic_kwargs, marked_tools, api_messages)
+        return anthropic_kwargs
     if agent.api_mode == "bedrock_converse":
         return _build_bedrock_kwargs(agent, api_messages, tools_for_api, reasoning_config)
     # Rotation-stable logical cache scope shared by every OpenAI-wire branch

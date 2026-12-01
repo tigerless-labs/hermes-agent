@@ -2117,6 +2117,10 @@ DEFAULT_CONFIG = {
                 "set_theme", "read_terminal", "read_window_below", "focus_pane",
             ],
         },
+        # Lara fork: on the Anthropic Messages API a plugin's client tool search loads tools as deferred tools
+        # its results reference (agent/anthropic_tool_references.py), so a load keeps the prompt cache;
+        # false = upstream plain loading (a loaded definition appends to the tool array).
+        "anthropic_tool_references": False,
         # Remote connector discovery/lifecycle through the Nous tool gateway.
         # The flag is the user's off switch; availability additionally requires
         # the portal sign-in every managed tool gates on.
