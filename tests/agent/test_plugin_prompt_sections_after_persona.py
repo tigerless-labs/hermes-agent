@@ -85,3 +85,20 @@ def test_a_section_renderer_learns_the_chat_type(sections, chat_type, expected):
     agent._chat_type = chat_type
     build_system_prompt(agent)
     assert sections[0]["chat_type"] == expected
+
+
+@pytest.mark.parametrize("budget, kept", [(None, ["example.first"]), (20_000, ["example.first", "example.second"])])
+def test_the_total_for_all_sections_is_a_setting(monkeypatch, budget, kept):
+    from hermes_cli import plugins_dispatch
+
+    chunk = plugins_dispatch.MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS - 1_000
+    manager = PluginManager()
+    ctx = PluginContext(PluginManifest(name="example-plugin", key="example-plugin", source="user"), manager)
+    for section_id in ("example.first", "example.second"):
+        ctx.register_system_prompt_section(section_id, "a" * min(chunk, 4_000), max_chars=4_000)
+    ctx.register_system_prompt_section("example.third", "a" * 4_000, max_chars=4_000)
+    settings = {} if budget is None else {"prompt_sections_total_chars": budget}
+    monkeypatch.setattr(plugins_dispatch, "load_config_readonly", lambda: {"plugins": settings})
+    rendered = [item.id for item in manager.render_system_prompt_sections({})]
+    assert rendered[: len(kept)] == kept
+    assert (len(rendered) == 3) is (budget is not None)

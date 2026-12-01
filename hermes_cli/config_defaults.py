@@ -1802,6 +1802,9 @@ DEFAULT_CONFIG = {
         # skipped with the reason "load timed out" and the rest keep loading; the stuck worker thread is
         # abandoned. 0 = no deadline (load inline). Max 600.
         "load_timeout_seconds": 10,
+        # Lara fork: total characters for all plugin prompt sections of a session, frames included; a section
+        # over it is skipped. 0 = upstream's 8,000.
+        "prompt_sections_total_chars": 0,
         # Read-only plugin update-check cadence, hours (gateway tick; 0 disables). Applying stays
         # explicit: `hermes plugins update <name>`, or auto_apply below (git-class plugins only,
         # scan-gated by that same pipeline).
