@@ -456,12 +456,14 @@ def _cgroup_limits_available(image: str) -> bool:
     if not docker_exe or not image:
         return False  # not cached: docker may appear later in this process
 
+    probe_name = f"hermes-probe-{uuid.uuid4().hex[:8]}"  # Lara fork: named, so a failed run is removed
     try:
         result = run_capture(
-            [docker_exe, "run", "--rm", "--cpus", "0.5", "--memory", "64m", "--pids-limit", "32",
+            [docker_exe, "run", "--rm", "--name", probe_name, "--cpus", "0.5", "--memory", "64m", "--pids-limit", "32",
              image, "sleep", "0"],
             timeout=60)
     except Exception as e:
+        _remove_probe_container(docker_exe, probe_name)
         logger.warning("Cgroup limit probe failed; containers run without "
                        "CPU/memory/PID limits until a probe succeeds: %s", e)
         return False
@@ -470,6 +472,7 @@ def _cgroup_limits_available(image: str) -> bool:
         return True
     stderr = (result.stderr or "").strip()
     if "cgroup" not in stderr.lower():
+        _remove_probe_container(docker_exe, probe_name)
         # Pull/manifest/daemon errors say nothing about cgroup support: not cached.
         logger.warning(
             "Cgroup limit probe could not determine support (docker exited %d: %s). "
@@ -484,6 +487,33 @@ def _cgroup_limits_available(image: str) -> bool:
         "memory and pids cgroup controllers to this container. Probe stderr: %s",
         stderr[:500])
     return False
+
+
+def _remove_probe_container(docker_exe: str, name: str) -> None:
+    """Lara fork: a probe refused at start stays "Created" (``--rm`` acts only on exit) and holds a place under a container cap."""
+    subprocess.run([docker_exe, "rm", "-f", name], capture_output=True, timeout=10, stdin=subprocess.DEVNULL, check=False)
+
+
+_cgroup_limits_probed_alone = _cgroup_limits_available
+_cgroup_probe_lock = threading.Lock()
+_cgroup_probe_runs = 0
+_cgroup_probe_last: Optional[bool] = None
+
+
+def _cgroup_limits_available(image: str) -> bool:
+    """Lara fork: spawns that arrive while a probe runs take its answer instead of each running a probe container."""
+    global _cgroup_probe_runs, _cgroup_probe_last
+    if _cgroup_limits_ok is not None:
+        return _cgroup_limits_ok
+    runs_seen = _cgroup_probe_runs
+    with _cgroup_probe_lock:
+        if _cgroup_limits_ok is not None:
+            return _cgroup_limits_ok
+        if _cgroup_probe_runs != runs_seen:
+            return bool(_cgroup_probe_last)
+        _cgroup_probe_last = _cgroup_limits_probed_alone(image)
+        _cgroup_probe_runs += 1
+        return _cgroup_probe_last
 
 
 def _docker_unavailable(log_msg: str, *log_args, error: str, hint: str, exc_info: bool = False):

@@ -1031,6 +1031,16 @@ def _probe_remote_backend(env_type: str) -> str | None:
     return formatted or None
 
 
+_probe_remote_backend_alone = _probe_remote_backend
+_backend_probe_lock = threading.Lock()
+
+
+def _probe_remote_backend(env_type: str) -> str | None:
+    """Lara fork: concurrent prompt builds on a cold process wait for one probe instead of each building a sandbox."""
+    with _backend_probe_lock:
+        return _probe_remote_backend_alone(env_type)
+
+
 def _clear_backend_probe_cache() -> None:
     """Test helper — drop the backend probe cache so monkeypatched backends take effect."""
     _BACKEND_PROBE_CACHE.clear()
