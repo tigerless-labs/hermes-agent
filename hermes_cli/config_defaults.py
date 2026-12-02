@@ -2361,6 +2361,9 @@ DEFAULT_CONFIG = {
         # per-turn path uses); the sessions.json mirror gets it at the next whole-index write. Resets, heals and
         # recoveries keep the full rewrite. False rewrites the whole index for every new session, as upstream.
         "new_session_row_only": False,
+        # True (fork, Lara): a file named with MEDIA: in a note beside a tool call is delivered with the final reply,
+        # each path once. False keeps upstream: the note's tag is stripped for display and nothing delivers it.
+        "commentary_media": False,
         "api_server": {  # OpenAI-compatible API server platform (gateway/platforms/api_server.py).
             # Max concurrent agent runs. Requests to /v1/chat/completions, /v1/responses, and
             # /v1/runs beyond this get HTTP 429 + Retry-After, bounding CPU/memory/LLM-quota
