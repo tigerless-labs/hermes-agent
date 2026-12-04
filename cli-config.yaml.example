@@ -1021,6 +1021,9 @@ memory:
   # Shared gateways (many people, many chats): one MEMORY.md per chat under memories/chats/,
   # USER.md only in direct messages, no built-in memory for cron/background sessions.
   partition_by_chat: false
+  # One MEMORY.md + USER.md per person under memories/people/, from every chat they talk in; a group
+  # chat's existing notes are shown read-only; sessions without a speaker get no built-in memory.
+  partition_by_speaker: false
   
   # Character limits (~2.75 chars per token, model-independent)
   memory_char_limit: 2200   # ~800 tokens

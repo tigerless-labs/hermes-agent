@@ -1394,6 +1394,10 @@ DEFAULT_CONFIG = {
         # One MEMORY.md per chat for gateways shared by many people; USER.md only in direct messages;
         # sessions outside any chat (cron, background) get no built-in memory.
         "partition_by_chat": False,
+        # One MEMORY.md + USER.md per person (the session's speaker), read and written from every chat
+        # they talk in; a group chat's existing notes are shown read-only; no speaker, no memory.
+        # Wins over partition_by_chat.
+        "partition_by_speaker": False,
         # Approval gate for memory writes on BOTH foreground turns and the background review fork.
         # true = foreground writes prompt inline; background writes are staged (/memory
         # pending|approve <id>|reject <id>). To disable memory: memory_enabled.

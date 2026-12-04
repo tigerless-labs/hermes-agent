@@ -316,18 +316,61 @@ _DIRECT_CHAT_TYPES = frozenset({"dm", "direct", "private"})
 
 @dataclass(frozen=True)
 class MemoryPartition:
-    """Where one session's built-in memory lives when ``memory.partition_by_chat`` is on."""
+    """Where one session's built-in memory lives when ``memory.partition_by_chat`` or
+    ``memory.partition_by_speaker`` is on; ``shared_notes`` is a group chat's notes shown read-only."""
 
     directory: Optional[Path]
     notes: bool
     profile: bool
+    speaker: bool = False
+    shared_notes: Optional[Path] = None
+
+
+GROUP_NOTES_HEADER = "GROUP NOTES (this group chat's notes, kept from earlier; read-only, shown for context)"
+
+
+class _GroupNotesStore(MemoryStore):
+    """A group chat's MEMORY.md, loaded (and threat-scanned) like any store, rendered under its own header."""
+
+    def _render_block(self, target: str, entries: list[str]) -> str:
+        if not entries:
+            return ""
+        sep = "═" * 46
+        return f"{sep}\n{GROUP_NOTES_HEADER}\n{sep}\n{ENTRY_DELIMITER.join(entries)}"
+
+
+def group_notes_store(partition: MemoryPartition) -> Optional[MemoryStore]:
+    """The read-only store for ``partition.shared_notes``; None when there is none."""
+    if partition.shared_notes is None:
+        return None
+    store = _GroupNotesStore(memory_enabled=True, user_profile_enabled=False, memory_dir=partition.shared_notes)
+    store.load_from_disk()
+    return store
+
+
+def _speaker_partition(platform: Optional[str], chat_id: Optional[str], chat_type: Optional[str],
+                       user_id: Optional[str]) -> MemoryPartition:
+    """One directory per person under ``<memories>/people``, both stores, from every chat; a group
+    chat's existing notes ride along read-only; no speaker, no memory."""
+    if not platform or not user_id:
+        return MemoryPartition(None, False, False, speaker=True)
+    from hermes_constants import chat_scope_slug
+    shared = None
+    if chat_id and str(chat_type or "").strip().lower() not in _DIRECT_CHAT_TYPES:
+        candidate = get_memory_dir() / "chats" / chat_scope_slug(platform, chat_id)
+        shared = candidate if (candidate / "MEMORY.md").is_file() else None
+    return MemoryPartition(get_memory_dir() / "people" / chat_scope_slug(platform, user_id), True, True,
+                           speaker=True, shared_notes=shared)
 
 
 def memory_partition(section: Optional[dict[str, Any]], platform: Optional[str], chat_id: Optional[str],
-                     chat_type: Optional[str]) -> Optional[MemoryPartition]:
-    """None unless ``partition_by_chat`` is on. Then every chat gets its own directory under
+                     chat_type: Optional[str], *, user_id: Optional[str] = None) -> Optional[MemoryPartition]:
+    """None unless ``partition_by_speaker`` or ``partition_by_chat`` is on; the speaker switch wins.
+    With ``partition_by_chat`` every chat gets its own directory under
     ``<memories>/chats``; the person profile (USER.md) is kept only in direct messages, because a
     shared chat has many people; a session outside any chat (cron, background) gets no memory."""
+    if is_truthy_value((section or {}).get("partition_by_speaker"), default=False):
+        return _speaker_partition(platform, chat_id, chat_type, user_id)
     if not is_truthy_value((section or {}).get("partition_by_chat"), default=False):
         return None
     if not platform or not chat_id:
