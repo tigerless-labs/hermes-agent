@@ -4304,6 +4304,7 @@ class GatewayRunner(
             async_delivery=_async_delivery,
             cron_session="",
             group_chat=group_chat_value(context.source),
+            origin_message_id=str(getattr(context.source, "origin_message_id", None) or ""),
             event_proof=getattr(context.source, "event_proof", None) or "")
 
     def _clear_session_env(self, tokens: list) -> None:
