@@ -348,6 +348,27 @@ memory:
 
 `memory_enabled` and `user_profile_enabled` still apply on top: a partition can only narrow them.
 
+## Partitioning memory by person (`partition_by_speaker`)
+
+When each person has their own session in every chat (a line per person in group threads), memory can
+follow the person instead of the chat:
+
+```yaml
+memory:
+  partition_by_speaker: true
+```
+
+- Each person (the session's speaker, as the platform reports the sender) gets their own `MEMORY.md`
+  and `USER.md` under `memories/people/<platform>-<user id>/`, read and written from every chat they
+  talk in — direct messages and group chats alike.
+- In a group chat, the chat's existing notes from `partition_by_chat` (if any) are shown read-only in
+  the system prompt under their own header; the memory tool writes only the person's own files.
+- A session without a speaker gets no built-in memory.
+- The background memory review writes into the speaker's files, like the session it reviews.
+- The memory guidance tells the model the memory belongs to the person and follows them.
+
+It wins over `partition_by_chat` when both are on; `memory_enabled` and `user_profile_enabled` still narrow it.
+
 ## Controlling memory writes (`write_approval`)
 
 By default the agent saves memory freely — including from the background
