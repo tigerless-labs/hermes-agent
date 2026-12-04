@@ -374,6 +374,19 @@ _ISOLATION_OVERRIDE_KEYS = frozenset({
 })
 
 
+KEPT_DISK_OVERRIDE = "kept_disk"
+
+
+def _task_kept_disk(container_task_id: str) -> str:
+    """The kept disk registered for the container keyed *container_task_id* (alias children resolve to the
+    parent's key, so they find the parent's), or "" unless terminal.docker_kept_disk is on. Not an isolation
+    key: it never changes which container a task resolves to."""
+    if not _tenv_bool("TERMINAL_DOCKER_KEPT_DISK", "false"):
+        return ""
+    name = (_task_env_overrides.get(container_task_id) or {}).get(KEPT_DISK_OVERRIDE)
+    return name if isinstance(name, str) else ""
+
+
 def _has_isolation_overrides(task_id: Optional[str]) -> bool:
     """True when *task_id* registered image/env_type overrides — the single
     "isolated RL/benchmark rollout" predicate shared by key resolution and

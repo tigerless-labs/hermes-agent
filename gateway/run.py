@@ -1496,6 +1496,40 @@ def _collect_auto_append_media_tags(
     return media_tags, has_voice_directive
 
 
+def _commentary_media() -> bool:
+    """``gateway.commentary_media`` (fork, Lara): a file named in a note beside a tool call is delivered with the
+    final reply. Upstream strips the note's ``MEDIA:`` tag for display and delivers media from the final reply
+    only, so the file never went out."""
+    return (_load_gateway_config().get("gateway") or {}).get("commentary_media") is True
+
+
+def _note_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    return ""
+
+
+def _append_commentary_media_tags(final_response: str, messages: list[dict[str, Any]], history_offset: int = 0,
+                                  history_media_paths: Optional[set] = None) -> str:
+    """Lara fork: this turn's notes beside tool calls lend their ``MEDIA:`` paths to the final reply, each path
+    once and none the reply already names; the reply's own extraction and checks then deliver them."""
+    if not _commentary_media():
+        return final_response
+    known = set(history_media_paths or ()) | {path for path, _voice in BasePlatformAdapter.extract_media(final_response)[0]}
+    new_messages = messages[history_offset:] if history_offset and len(messages) >= history_offset else messages
+    added: list[str] = []
+    for msg in new_messages:
+        if msg.get("role") != "assistant" or not msg.get("tool_calls"):
+            continue
+        for path, _voice in BasePlatformAdapter.extract_media(_note_text(msg.get("content")))[0]:
+            if path not in known:
+                known.add(path)
+                added.append(f"MEDIA:{path}")
+    return final_response + "\n" + "\n".join(added) if added else final_response
+
+
 def _collect_history_media_paths(agent_history: list[dict[str, Any]]) -> set:
     """Dedup set of media paths already delivered (JSON-payload and assistant-message shapes alike).
 
@@ -4270,7 +4304,8 @@ class GatewayRunner(
             async_delivery=_async_delivery,
             cron_session="",
             group_chat=group_chat_value(context.source),
-            origin_message_id=str(getattr(context.source, "origin_message_id", None) or ""))
+            origin_message_id=str(getattr(context.source, "origin_message_id", None) or ""),
+            event_proof=getattr(context.source, "event_proof", None) or "")
 
     def _clear_session_env(self, tokens: list) -> None:
         """Restore session context variables to their pre-handler values."""

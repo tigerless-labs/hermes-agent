@@ -80,6 +80,9 @@ DEFAULT_CONFIG = {
         # separators, CamelCase, a _tool suffix, <platform>.<tool>), never to the nearest different tool.
         # True keeps upstream's fuzzy match.
         "tool_name_fuzzy_repair": True,
+        # context_length_lookup_once: True keeps the first answer Anthropic's /v1/models gave for a model at an
+        # endpoint for the rest of the process; a lookup without an answer is asked again. False asks every time.
+        "context_length_lookup_once": False,
         # Optional one-time model-visible checkpoint warning before a finite turn cap is exhausted.
         # null = off; set a ratio strictly between 0 and 1 (for example, 0.75).
         "budget_warning_ratio": None,
@@ -385,6 +388,9 @@ DEFAULT_CONFIG = {
         # "chat": each chat writes and mounts only its own cache/<kind>/chats/<chat> (uploads, screenshots,
         # web pages, spillover), media delivery refuses other chats' files, chat-less sessions mount none.
         "docker_cache_scope": "shared",
+        # true: a session sandbox whose task registered a kept_disk override mounts <hermes home>/kept-disks/<name>
+        # home and workspace at /root and /workspace instead of tmpfs; the disk outlives the sandbox.
+        "docker_kept_disk": False,
         # true: the terminal tool words waiting as background work that wakes the model when it exits
         # (messaging gateways), and a foreground command whose sleeps reach the limit below starts there.
         "wait_in_background": False,
@@ -415,6 +421,12 @@ DEFAULT_CONFIG = {
         # true: a sandbox background job's log is read once more after it exits, so a line written just
         # before the exit is kept (upstream finishes on the exit without reading again).
         "read_output_after_exit": False,
+        # How a daemon's "busy" refusal of a new container begins (a gate capping containers at once). Set, such a
+        # docker run is asked again every docker_busy_retry_seconds for at most docker_busy_wait_seconds, then fails
+        # with the daemon's own message; empty = upstream (fails at once, the message dropped).
+        "docker_busy_refusal": "",
+        "docker_busy_wait_seconds": 0,
+        "docker_busy_retry_seconds": 5,
     },
 
     "web": {
@@ -623,6 +635,10 @@ DEFAULT_CONFIG = {
         # cannot count, errors and timeouts keep the estimate. False keeps upstream's estimate.
         "provider_token_count": False,
         "provider_token_count_timeout_seconds": 2,
+        # provider_token_count_bound: True counts only when the request could reach a decision line: the last
+        # request's real size plus an upper bound (UTF-8 length plus framing) on each part added since stands in
+        # while it stays under the threshold, so decisions equal the exact count's. False counts every time.
+        "provider_token_count_bound": False,
         # tail_budget_real_tokens: a real-token cap on the verbatim tail a compaction keeps, converted through the
         # session's own real-to-estimate ratio from provider counts; null keeps upstream's chars/4 budget.
         # tail_tool_rounds: newest tool rounds the tail keeps whole (upstream 6). tail_demote_to_file: older long
@@ -1793,6 +1809,9 @@ DEFAULT_CONFIG = {
         # skipped with the reason "load timed out" and the rest keep loading; the stuck worker thread is
         # abandoned. 0 = no deadline (load inline). Max 600.
         "load_timeout_seconds": 10,
+        # Lara fork: total characters for all plugin prompt sections of a session, frames included; a section
+        # over it is skipped. 0 = upstream's 8,000.
+        "prompt_sections_total_chars": 0,
         # Read-only plugin update-check cadence, hours (gateway tick; 0 disables). Applying stays
         # explicit: `hermes plugins update <name>`, or auto_apply below (git-class plugins only,
         # scan-gated by that same pipeline).
@@ -2108,6 +2127,10 @@ DEFAULT_CONFIG = {
                 "set_theme", "read_terminal", "read_window_below", "focus_pane",
             ],
         },
+        # Lara fork: on the Anthropic Messages API a plugin's client tool search loads tools as deferred tools
+        # its results reference (agent/anthropic_tool_references.py), so a load keeps the prompt cache;
+        # false = upstream plain loading (a loaded definition appends to the tool array).
+        "anthropic_tool_references": False,
         # Remote connector discovery/lifecycle through the Nous tool gateway.
         # The flag is the user's off switch; availability additionally requires
         # the portal sign-in every managed tool gates on.
@@ -2334,6 +2357,13 @@ DEFAULT_CONFIG = {
         # the person who started the work, or as no one when the work names nobody. Upstream reuses the origin whole,
         # so in a shared thread every wake ran as the thread's opener. False keeps upstream's behaviour.
         "wake_as_starter": False,
+        # True: a session for a key that had no route writes only its own routing row (the single-row upsert the
+        # per-turn path uses); the sessions.json mirror gets it at the next whole-index write. Resets, heals and
+        # recoveries keep the full rewrite. False rewrites the whole index for every new session, as upstream.
+        "new_session_row_only": False,
+        # True (fork, Lara): a file named with MEDIA: in a note beside a tool call is delivered with the final reply,
+        # each path once. False keeps upstream: the note's tag is stripped for display and nothing delivers it.
+        "commentary_media": False,
         "api_server": {  # OpenAI-compatible API server platform (gateway/platforms/api_server.py).
             # Max concurrent agent runs. Requests to /v1/chat/completions, /v1/responses, and
             # /v1/runs beyond this get HTTP 429 + Retry-After, bounding CPU/memory/LLM-quota

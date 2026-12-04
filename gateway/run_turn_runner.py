@@ -2064,6 +2064,10 @@ class TurnRunner:
             # defaults agent_persisted differently when the key is absent.
             return {"final_response": final_response, **common}
         final_response = self._append_auto_media_tags(final_response, result, agent_history, history_media_paths)
+        from gateway.run import _append_commentary_media_tags
+        final_response = _append_commentary_media_tags(final_response, result.get("messages", []),
+                                                       history_offset=len(agent_history),
+                                                       history_media_paths=history_media_paths)
         # Auto-titling runs at TURN START (agent/turn_context.py) from the user's message alone, so a
         # failed/interrupted turn is still titled.
         return {

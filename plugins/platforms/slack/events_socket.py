@@ -6,6 +6,10 @@ Mode would carry. Each is dispatched through the same Bolt app in socket-mode fo
 Content a listener puts in its ack (a slash command's ephemeral "Running /x") cannot ride a response the endpoint
 already sent, so it goes to the payload's Slack ``response_url`` afterwards. ``{"ack": id}`` goes back once the payload
 is dispatched; an unanswered one is the sender's to hand over again. Unset keeps Socket Mode.
+
+A line may also carry ``event_proof``: an opaque string the sender vouches for that event with. It rides with the
+dispatched payload under ``EVENT_PROOF_BODY_KEY`` for the adapter to put on the message's source; a body never keeps
+that key from anywhere else. The proof is never logged.
 """
 
 from __future__ import annotations
@@ -22,6 +26,8 @@ logger = logging.getLogger(__name__)
 KINDS = frozenset({"events_api", "interactive", "slash_commands"})
 LINE_LIMIT_BYTES = 16 * 1024 * 1024
 SLACK_REPLY_URL = re.compile(r"https://(?:[a-z0-9-]+\.)*slack\.com/\S*")
+EVENT_PROOF_FIELD = "event_proof"
+EVENT_PROOF_BODY_KEY = "_hermes_event_proof"
 
 
 def is_slack_reply_url(url: Any) -> bool:
@@ -38,7 +44,16 @@ def _handed(line: bytes) -> Optional[tuple[str, Optional[dict]]]:
     if not isinstance(message_id, str) or not message_id:
         return None
     body = payload.get("body")
-    return message_id, body if payload.get("kind") in KINDS and isinstance(body, dict) else None
+    if payload.get("kind") not in KINDS or not isinstance(body, dict):
+        return message_id, None
+    return message_id, _with_proof(body, payload.get(EVENT_PROOF_FIELD))
+
+
+def _with_proof(body: dict, proof: Any) -> dict:
+    body.pop(EVENT_PROOF_BODY_KEY, None)
+    if isinstance(proof, str) and proof:
+        body[EVENT_PROOF_BODY_KEY] = proof
+    return body
 
 
 def _ack_content(response: Any) -> Optional[dict]:

@@ -24,6 +24,7 @@ from typing import Optional
 
 from hermes_constants import get_hermes_home
 from tools.environments.base import BaseEnvironment, EnvironmentConnectionError, _SHELL_ENV_NAME_RE
+from tools.environments.docker_busy import raise_if_busy, run_while_busy
 from tools.terminal_tool_config import (
     _host_path_key, _is_windows_drive_path, cwd_follows_host_mount,
 )
@@ -48,6 +49,18 @@ _DOCKER_SEARCH_PATHS = [
 _docker_executable: Optional[str] = None  # resolved once, cached
 _ENV_VAR_NAME_RE = _SHELL_ENV_NAME_RE
 _ENVIRONMENT_LABEL_KEY = "hermes-environment"
+# terminal.docker_kept_disk: a session sandbox may carry a kept disk, <hermes home>/kept-disks/<name>, whose
+# home and workspace parts replace the /root and /workspace tmpfs and outlive every sandbox that carried them.
+KEPT_DISKS_DIR = "kept-disks"
+KEPT_DISK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}")
+
+
+def kept_disk_dirs(name: str) -> Optional[tuple[str, str]]:
+    """``(home, workspace)`` of the kept disk *name*, or None when the name is not a plain kept-disk name."""
+    if not isinstance(name, str) or not KEPT_DISK_NAME.fullmatch(name):
+        return None
+    disk = get_hermes_home() / KEPT_DISKS_DIR / name
+    return str(disk / "home"), str(disk / "workspace")
 
 
 def _normalize_forward_env_names(forward_env: list[str] | None) -> list[str]:
@@ -443,12 +456,14 @@ def _cgroup_limits_available(image: str) -> bool:
     if not docker_exe or not image:
         return False  # not cached: docker may appear later in this process
 
+    probe_name = f"hermes-probe-{uuid.uuid4().hex[:8]}"  # Lara fork: named, so a failed run is removed
     try:
         result = run_capture(
-            [docker_exe, "run", "--rm", "--cpus", "0.5", "--memory", "64m", "--pids-limit", "32",
+            [docker_exe, "run", "--rm", "--name", probe_name, "--cpus", "0.5", "--memory", "64m", "--pids-limit", "32",
              image, "sleep", "0"],
             timeout=60)
     except Exception as e:
+        _remove_probe_container(docker_exe, probe_name)
         logger.warning("Cgroup limit probe failed; containers run without "
                        "CPU/memory/PID limits until a probe succeeds: %s", e)
         return False
@@ -457,6 +472,7 @@ def _cgroup_limits_available(image: str) -> bool:
         return True
     stderr = (result.stderr or "").strip()
     if "cgroup" not in stderr.lower():
+        _remove_probe_container(docker_exe, probe_name)
         # Pull/manifest/daemon errors say nothing about cgroup support: not cached.
         logger.warning(
             "Cgroup limit probe could not determine support (docker exited %d: %s). "
@@ -471,6 +487,33 @@ def _cgroup_limits_available(image: str) -> bool:
         "memory and pids cgroup controllers to this container. Probe stderr: %s",
         stderr[:500])
     return False
+
+
+def _remove_probe_container(docker_exe: str, name: str) -> None:
+    """Lara fork: a probe refused at start stays "Created" (``--rm`` acts only on exit) and holds a place under a container cap."""
+    subprocess.run([docker_exe, "rm", "-f", name], capture_output=True, timeout=10, stdin=subprocess.DEVNULL, check=False)
+
+
+_cgroup_limits_probed_alone = _cgroup_limits_available
+_cgroup_probe_lock = threading.Lock()
+_cgroup_probe_runs = 0
+_cgroup_probe_last: Optional[bool] = None
+
+
+def _cgroup_limits_available(image: str) -> bool:
+    """Lara fork: spawns that arrive while a probe runs take its answer instead of each running a probe container."""
+    global _cgroup_probe_runs, _cgroup_probe_last
+    if _cgroup_limits_ok is not None:
+        return _cgroup_limits_ok
+    runs_seen = _cgroup_probe_runs
+    with _cgroup_probe_lock:
+        if _cgroup_limits_ok is not None:
+            return _cgroup_limits_ok
+        if _cgroup_probe_runs != runs_seen:
+            return bool(_cgroup_probe_last)
+        _cgroup_probe_last = _cgroup_limits_probed_alone(image)
+        _cgroup_probe_runs += 1
+        return _cgroup_probe_last
 
 
 def _docker_unavailable(log_msg: str, *log_args, error: str, hint: str, exc_info: bool = False):
@@ -654,7 +697,8 @@ class DockerEnvironment(BaseEnvironment):
         shm_size: str = _DEFAULT_SHM_SIZE,
         shared_container_key: str = "",
         snap_compat: bool = False,
-        image_pinned: bool = False):
+        image_pinned: bool = False,
+        kept_disk: str = ""):
         if cwd == "~":
             cwd = "/root"
         super().__init__(cwd=cwd, timeout=timeout)
@@ -671,6 +715,7 @@ class DockerEnvironment(BaseEnvironment):
         self._init_env_values: dict[str, str] = {}
         self._workspace_dir: Optional[str] = None
         self._home_dir: Optional[str] = None
+        self._kept_disk_dirs = kept_disk_dirs(kept_disk) if kept_disk else None
         logger.info("DockerEnvironment volumes: %s", volumes)
         if volumes is not None and not isinstance(volumes, list):
             logger.warning("docker_volumes config is not a list: %r", volumes)
@@ -887,6 +932,15 @@ class DockerEnvironment(BaseEnvironment):
                 self._workspace_dir = str(sandbox / "workspace")
                 os.makedirs(self._workspace_dir, exist_ok=True)
                 writable_args += ["-v", f"{self._workspace_dir}:/workspace"]
+        elif getattr(self, "_kept_disk_dirs", None):
+            # Never _home_dir/_workspace_dir: those are removed at close, a kept disk outlives the sandbox.
+            kept_home, kept_workspace = self._kept_disk_dirs
+            os.makedirs(kept_home, exist_ok=True)
+            writable_args += ["-v", f"{kept_home}:/root"]
+            if mount_workspace:
+                os.makedirs(kept_workspace, exist_ok=True)
+                writable_args += ["-v", f"{kept_workspace}:/workspace"]
+            writable_args += ["--tmpfs", "/home:rw,exec,size=1g"]
         else:
             writable_args += ["--tmpfs", "/workspace:rw,exec,size=10g"] if mount_workspace else []
             writable_args += ["--tmpfs", "/home:rw,exec,size=1g", "--tmpfs", "/root:rw,exec,size=1g"]
@@ -1017,14 +1071,15 @@ class DockerEnvironment(BaseEnvironment):
         run_cmd = self._run_command(container_name, cwd)
         logger.debug("Starting container: %s", ' '.join(run_cmd))
         try:
-            result = run_capture(
+            result = run_while_busy(lambda: run_capture(
                 run_cmd, timeout=120, check=True,  # image pull may take a while
-                env=self._docker_client_env(self._run_env_values))
+                env=self._docker_client_env(self._run_env_values)))
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             logger.warning("docker run failed for %s, cleaning up orphaned container: %s", container_name, e)
             subprocess.run(
                 [self._docker_exe, "rm", "-f", container_name],
                 capture_output=True, timeout=10, stdin=subprocess.DEVNULL, check=False)
+            raise_if_busy(e)
             raise
         container_id = result.stdout.strip()
         logger.info("Started container %s (%s)", container_name, container_id[:12])
