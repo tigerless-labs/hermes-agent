@@ -75,6 +75,10 @@ try:
     from .events_socket import EVENT_PROOF_BODY_KEY, SlackEventsSocket
 except ImportError:  # pragma: no cover - plugin loaded outside package context
     from events_socket import EVENT_PROOF_BODY_KEY, SlackEventsSocket  # type: ignore
+try:
+    from . import history_socket
+except ImportError:  # pragma: no cover - plugin loaded outside package context
+    import history_socket  # type: ignore
 
 
 logger = logging.getLogger(__name__)
@@ -1925,6 +1929,14 @@ class SlackAdapter(BasePlatformAdapter):
     def _events_socket_path(self) -> str:
         """``SLACK_EVENTS_SOCKET`` (fork): payloads come over this local socket instead of Socket Mode."""
         return str(_extra_or_secret(self.config.extra, "events_socket", "SLACK_EVENTS_SOCKET", "") or "").strip()
+
+    async def _kept_replies(self, channel_id: str, ts: str, limit: int, team_id: str) -> Optional[dict]:
+        """``extra.history_socket`` / ``SLACK_HISTORY_SOCKET`` (fork, Lara): the thread as a local socket kept it,
+        None when unset or not covered there (history_socket.py)."""
+        path = str(_extra_or_secret(self.config.extra, "history_socket", "SLACK_HISTORY_SOCKET", "") or "").strip()
+        if not path:
+            return None
+        return await history_socket.replies(path, channel=channel_id, ts=ts, limit=limit, team=team_id or "")
 
     def _start_events_socket(self, path: str) -> None:
         self._events_socket = SlackEventsSocket(self._app, path, trust_env=gateway_trust_env())
@@ -4324,7 +4336,7 @@ class SlackAdapter(BasePlatformAdapter):
         item_user = event.get("item_user") or ""
         if client is not None:
             try:
-                history = await client.conversations_replies(
+                history = await self._kept_replies(channel_id, msg_ts, 1, team_id) or await client.conversations_replies(
                     channel=channel_id, ts=msg_ts, limit=1, inclusive=True)
                 messages = (history or {}).get("messages") or []
                 if messages:
@@ -6421,6 +6433,9 @@ class SlackAdapter(BasePlatformAdapter):
     async def _conversations_replies_with_backoff(
         self, channel_id: str, thread_ts: str, limit: int, team_id: str) -> Any:
         """``conversations.replies`` with 1s/2s backoff on Tier-3 rate limits (429)."""
+        kept = await self._kept_replies(channel_id, thread_ts, limit, team_id)
+        if kept is not None:
+            return kept
         client = self._get_client(channel_id, team_id=team_id)
         with_lines = {"include_all_metadata": True} if self._slack_thread_lines() else {}
         for attempt in range(3):
@@ -6566,7 +6581,7 @@ class SlackAdapter(BasePlatformAdapter):
                 return (root.get("text") or "").strip()
         try:
             client = self._get_client(channel_id, team_id=team_id)
-            result = await client.conversations_replies(
+            result = await self._kept_replies(channel_id, thread_ts, 1, team_id) or await client.conversations_replies(
                 channel=channel_id, ts=thread_ts, limit=1, inclusive=True)
             messages = result.get("messages", []) if result else []
             if not messages:
