@@ -309,6 +309,7 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
             getattr(agent, "_user_profile_enabled", True),
             skill_manage_available="skill_manage" in names,
             chat_scoped=getattr(agent, "_memory_chat_scoped", False),
+            speaker_scoped=getattr(agent, "_memory_speaker_scoped", False),
         )
     # Kanban lifecycle: resolved once at __init__ (_kanban_worker_guidance);
     # fallback paths must also limit task protocol guidance to dispatcher workers.
@@ -549,6 +550,9 @@ def _memory_parts(agent: Any) -> list[str]:
             block = agent._memory_store.format_for_system_prompt(kind) if enabled else None
             if block:
                 parts.append(block)
+    group_notes = getattr(agent, "_group_notes_store", None)
+    if group_notes is not None and (block := group_notes.format_for_system_prompt("memory")):
+        parts.append(block)
     # External memory provider system prompt block (additive to built-in). Gated on the same check
     # ``inject_memory_provider_tools`` uses so we never advertise provider tools that the agent's toolset
     # configuration has already gated off (#81014).
