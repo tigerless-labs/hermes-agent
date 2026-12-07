@@ -1320,19 +1320,24 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
         # Memory is optional — don't break agent init
         with suppress(Exception):
             from tools.memory_tool import (
-                MemoryStore, get_builtin_memory_config, get_builtin_memory_store_flags, memory_partition,
+                MemoryStore, get_builtin_memory_config, get_builtin_memory_store_flags, group_notes_store,
+                memory_partition,
             )
             mem_config = get_builtin_memory_config(_agent_cfg)
             agent._memory_enabled, agent._user_profile_enabled = get_builtin_memory_store_flags(
                 _agent_cfg
             )
             partition = memory_partition(mem_config, platform, getattr(agent, "_chat_id", None),
-                                         getattr(agent, "_chat_type", None))
-            agent._memory_chat_scoped = partition is not None
+                                         getattr(agent, "_chat_type", None), user_id=getattr(agent, "_user_id", None))
+            agent._memory_speaker_scoped = partition is not None and partition.speaker
+            agent._memory_chat_scoped = partition is not None and not partition.speaker
+            agent._group_notes_store = None if partition is None else group_notes_store(partition)
             if partition is not None:
                 agent._memory_enabled = agent._memory_enabled and partition.notes
                 agent._user_profile_enabled = agent._user_profile_enabled and partition.profile
             agent._memory_nudge_interval = int(mem_config.get("nudge_interval", 10))
+            agent._memory_change_notice = is_truthy_value(mem_config.get("change_notice"), default=False)
+            agent._memory_turn_reminder = str(mem_config.get("turn_reminder") or "").strip()
             if agent._memory_enabled or agent._user_profile_enabled:
                 agent._memory_store = MemoryStore(
                     memory_char_limit=mem_config.get("memory_char_limit", 2200),

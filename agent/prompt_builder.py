@@ -194,18 +194,25 @@ THIS_CHAT_SCOPE = (
     "kept for this chat alone (every chat has its own and a direct message's belongs to that person, "
     "so other chats' memory is not here) and loaded into each new session in this chat"
 )
+# memory.partition_by_speaker: the store is the speaker's own and follows them into every chat.
+SPEAKER_SCOPE = (
+    "kept for the person you are talking with — it is theirs alone and follows them into every chat with "
+    "you, direct messages and group chats alike — and loaded into each new session with them"
+)
 
 
 # Keep the every-session memory scope even when task knowledge cannot be saved as a skill.
 def build_memory_guidance(
     memory_enabled: bool = True, profile_enabled: bool = True, *, skill_manage_available: bool = True,
-    chat_scoped: bool = False,
+    chat_scoped: bool = False, speaker_scoped: bool = False,
 ) -> str:
     """Adapt store and skill-write guidance without widening what belongs in memory."""
     if not memory_enabled and not profile_enabled:
         return ""
     scope, every_session = (THIS_CHAT_SCOPE, "EVERY session in this chat") if chat_scoped else (
         ACROSS_SESSIONS_SCOPE, "EVERY session")
+    if speaker_scoped:
+        scope, every_session = SPEAKER_SCOPE, "EVERY session with this person"
     if memory_enabled:
         frame = (
             f"You have persistent memory, {scope}; "

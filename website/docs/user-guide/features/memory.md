@@ -348,6 +348,49 @@ memory:
 
 `memory_enabled` and `user_profile_enabled` still apply on top: a partition can only narrow them.
 
+## Partitioning memory by person (`partition_by_speaker`)
+
+When each person has their own session in every chat (a line per person in group threads), memory can
+follow the person instead of the chat:
+
+```yaml
+memory:
+  partition_by_speaker: true
+```
+
+- Each person (the session's speaker, as the platform reports the sender) gets their own `MEMORY.md`
+  and `USER.md` under `memories/people/<platform>-<user id>/`, read and written from every chat they
+  talk in — direct messages and group chats alike.
+- In a group chat, the chat's existing notes from `partition_by_chat` (if any) are shown read-only in
+  the system prompt under their own header; the memory tool writes only the person's own files.
+- A session without a speaker gets no built-in memory.
+- The background memory review writes into the speaker's files, like the session it reviews.
+- The memory guidance tells the model the memory belongs to the person and follows them.
+
+It wins over `partition_by_chat` when both are on; `memory_enabled` and `user_profile_enabled` still narrow it.
+
+## Telling a running conversation about memory changed elsewhere (`change_notice`, `turn_reminder`)
+
+A conversation keeps the memory snapshot in its system prompt for its whole life (a continuing session
+restores the stored prompt verbatim), so a preference saved in another chat only reaches it at the next
+compaction. Two switches close that gap without touching the prompt:
+
+```yaml
+memory:
+  change_notice: true
+  turn_reminder: "Before you reply, follow the preferences and habits recorded in this person's memory."
+```
+
+- `change_notice`: at the start of each turn the memory files (and a group chat's read-only notes) are
+  compared with what the session has been told; any difference rides that turn's message as a note
+  naming the file and the entries removed and added. Writes made by the conversation's own memory tool
+  count as told; a background review's writes are told. What a session has been told is recorded in the
+  session DB, so a rebuilt agent does not repeat a note; a rebuilt prompt (compaction) starts again from
+  what it carries. New entries in a note pass the same threat scan as the system prompt.
+- `turn_reminder`: one sentence added to every turn while built-in memory is on; empty means none.
+
+Both are off by default, and with them off nothing changes.
+
 ## Controlling memory writes (`write_approval`)
 
 By default the agent saves memory freely — including from the background
