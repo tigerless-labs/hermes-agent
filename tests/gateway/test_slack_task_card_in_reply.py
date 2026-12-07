@@ -267,3 +267,13 @@ async def test_a_new_message_in_the_line_drops_a_card_whose_turn_ended_without_a
         "thread_ts": "100.1", "text": "where did it stop?"})
     await adapter.send("D1", "It stopped at the terminal command.", metadata=dm_thread)
     assert not _plan(slack.posted()[-1]) and slack.deleted() == []
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_turns_card_is_never_carried():
+    slack = Slack()
+    adapter = _adapter(slack, task_card_stopped_title="Stopped after {duration}")
+    await _ended_turn(adapter, title="Stopped after 31s")
+    await adapter.send("C1", "Stopped. You can continue this session.", metadata=METADATA)
+    await adapter.send("C1", "It stopped at the terminal command.", metadata=METADATA)
+    assert all(not _plan(payload) for payload in slack.posted()) and slack.deleted() == []
