@@ -361,6 +361,25 @@ class _NativeTaskCardStream:
     last_tasks: list[dict[str, Any]] = field(default_factory=list)
 
 
+@dataclass
+class _EndedTaskCard:
+    """A card that ended a turn, kept for the reply that follows it (``extra.task_card_in_reply``)."""
+
+    ts: str
+    plan: dict[str, Any]
+    ended_at: float
+
+
+_TASK_CARD_IN_REPLY_SECONDS = 60
+_SLACK_BLOCKS_PER_MESSAGE = 50
+_SLACK_SECTION_TEXT_LIMIT = 3000
+
+
+def _ended_card_plan(title: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"type": "plan", "title": title[:_TASK_CHUNK_TEXT_LIMIT], "tasks": [
+        {"task_id": task["id"], "title": task["title"], "status": task["status"]} for task in tasks]}
+
+
 def check_slack_requirements() -> bool:
     """Check if Slack dependencies are available.
 
@@ -1181,6 +1200,7 @@ class SlackAdapter(BasePlatformAdapter):
         # Native progress streams; each owns a lock so concurrent start/append/stop
         # can't create duplicates or append after finalization.
         self._native_task_card_streams: dict[tuple[str, str, str], _NativeTaskCardStream] = {}
+        self._ended_task_cards: dict[tuple, _EndedTaskCard] = {}
         # Guard: set the Slack AI thread title once per DM thread, not per reply.
         self._titled_assistant_threads: set = set()
         # Slash-command contexts so send() can route the first reply ephemerally. Keyed
@@ -2185,6 +2205,80 @@ class SlackAdapter(BasePlatformAdapter):
         extra = self.config.extra if isinstance(self.config.extra, dict) else {}
         return self._truthy_config(extra.get("task_card_replace_sealed", False))
 
+    def native_task_card_in_reply(self) -> bool:
+        """``extra.task_card_in_reply``: the reply that follows an ended card in its thread and line, within
+        ``extra.task_card_in_reply_seconds``, goes out with the card's plan on top, and the card is deleted."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return self._truthy_config(extra.get("task_card_in_reply", False))
+
+    def _task_card_in_reply_seconds(self) -> float:
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        raw = extra.get("task_card_in_reply_seconds")
+        valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0
+        return float(raw) if valid else float(_TASK_CARD_IN_REPLY_SECONDS)
+
+    def _keep_ended_task_card(self, key: tuple, stream: "_NativeTaskCardStream", title: str) -> None:
+        if not (title and stream.stream_ts and self.native_task_card_in_reply()):
+            return
+        now = time.monotonic()
+        limit = self._task_card_in_reply_seconds()
+        self._ended_task_cards = {
+            kept_key: card for kept_key, card in self._ended_task_cards.items() if now - card.ended_at <= limit}
+        self._ended_task_cards[key] = _EndedTaskCard(stream.stream_ts, _ended_card_plan(title, stream.last_tasks), now)
+
+    def _take_ended_task_card(
+        self, chat_id: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]]
+    ) -> Optional[_EndedTaskCard]:
+        if not self._ended_task_cards or (metadata or {}).get(MESSAGE_TAG):
+            return None
+        key = self._native_task_card_key(chat_id, reply_to, metadata)
+        card = self._ended_task_cards.pop(key, None) if key is not None else None
+        if card is None or time.monotonic() - card.ended_at > self._task_card_in_reply_seconds():
+            return None
+        return card
+
+    def _blocks_carrying_card(self, card: _EndedTaskCard, blocks: Optional[list]) -> Optional[list]:
+        if not blocks or len(blocks) + 1 > _SLACK_BLOCKS_PER_MESSAGE:
+            return None
+        return [card.plan, *blocks]
+
+    async def _delete_carried_task_card(self, client, channel: str, card: _EndedTaskCard) -> None:
+        try:
+            await client.api_call("chat.delete", json={"channel": channel, "ts": card.ts})
+        except Exception as exc:
+            logger.info("[Slack] Task card %s carried by its reply but not deleted: %s", card.ts, exc)
+
+    async def _post_carrying_card(
+        self, card: _EndedTaskCard, chat_id: str, team_id: str, content: str, formatted: str,
+        thread_ts: Optional[str], line_owner: str,
+    ) -> Any:
+        """The reply as ONE message with ``card``'s plan on top, then the card deleted; None when the reply
+        does not fit one message or Slack refuses it, so the caller posts it as usual and the card stays."""
+        if len(self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)) != 1:
+            return None
+        rendered = self._maybe_blocks(content)
+        if not rendered and len(formatted) <= _SLACK_SECTION_TEXT_LIMIT:
+            rendered = [{"type": "section", "text": {"type": "mrkdwn", "text": formatted}}]
+        blocks = self._blocks_carrying_card(card, rendered)
+        if blocks is None:
+            return None
+        kwargs: dict[str, Any] = {
+            "channel": chat_id, "text": formatted, "blocks": blocks, "mrkdwn": True,
+            **_slack_unfurl_kwargs(self.config.extra)}
+        line_metadata = self._line_metadata(line_owner)
+        if line_metadata:
+            kwargs["metadata"] = line_metadata
+        if thread_ts:
+            kwargs["thread_ts"] = thread_ts
+        client = self._get_client(chat_id, team_id=team_id)
+        try:
+            result = await client.chat_postMessage(**kwargs)
+        except Exception as exc:
+            logger.info("[Slack] Reply carrying task card %s refused; posting it on its own: %s", card.ts, exc)
+            return None
+        await self._delete_carried_task_card(client, chat_id, card)
+        return result
+
     async def _delete_sealed_task_card(self, client, channel: str, sealed_ts: str) -> None:
         if not (sealed_ts and self.native_task_card_replaces_sealed()):
             return
@@ -2254,6 +2348,7 @@ class SlackAdapter(BasePlatformAdapter):
             stream = _NativeTaskCardStream(team_id=key[0], channel=chat_id, thread_ts=key[2])
             # No await between lookup and assignment, so racers share this lock.
             self._native_task_card_streams[key] = stream
+            self._ended_task_cards.pop(key, None)
         async with stream.lock:
             if stream.stopped:
                 return SendResult(success=False, error="Progress stream already stopped")
@@ -2347,6 +2442,7 @@ class SlackAdapter(BasePlatformAdapter):
                                 and self.native_task_card_replaces_sealed()):
                             raise
                         await self._end_sealed_task_card_anew(client, stream, payload["chunks"][0], metadata)
+                    self._keep_ended_task_card(key, stream, title)
             except Exception as exc:  # pragma: no cover - defensive logging
                 logger.debug("[Slack] Native task-card stopStream failed: %s", exc)
             finally:
@@ -2422,9 +2518,11 @@ class SlackAdapter(BasePlatformAdapter):
                 await self._send_files_only(chat_id, files, self._resolve_thread_ts(reply_to, metadata), metadata)
                 return stream_result
             formatted = self.format_message(content)
+            ended_card = self._take_ended_task_card(chat_id, reply_to, metadata)
             if files:
                 return await self._send_text_with_files(
-                    chat_id, team_id, content, formatted, files, self._resolve_thread_ts(reply_to, metadata), metadata)
+                    chat_id, team_id, content, formatted, files, self._resolve_thread_ts(reply_to, metadata), metadata,
+                    ended_card=ended_card)
             if not formatted or not formatted.strip():
                 # Slack returns ``no_text`` for blank posts; still the end of a
                 # delivery attempt, so the "is thinking..." status must clear.
@@ -2434,9 +2532,14 @@ class SlackAdapter(BasePlatformAdapter):
                 # stay stuck on "is thinking..." (#24117).
                 return SendResult(success=True)
             thread_ts = self._resolve_thread_ts(reply_to, metadata)
-            last_result = await self._post_chunks(chat_id, team_id, content, formatted, thread_ts,
-                                                  tag=(metadata or {}).get(MESSAGE_TAG),
-                                                  line_owner=self._send_line_owner(chat_id, thread_ts, metadata))
+            line_owner = self._send_line_owner(chat_id, thread_ts, metadata)
+            last_result = None
+            if ended_card is not None:
+                last_result = await self._post_carrying_card(
+                    ended_card, chat_id, team_id, content, formatted, thread_ts, line_owner)
+            if last_result is None:
+                last_result = await self._post_chunks(chat_id, team_id, content, formatted, thread_ts,
+                                                      tag=(metadata or {}).get(MESSAGE_TAG), line_owner=line_owner)
             # Clear Slack Assistant status as soon as the final message is posted.
             if thread_ts:
                 await self.stop_typing(chat_id, metadata=metadata)
@@ -2494,17 +2597,26 @@ class SlackAdapter(BasePlatformAdapter):
     async def _send_text_with_files(
         self, chat_id: str, team_id: str, content: str, formatted: str, files: List[str],
         thread_ts: Optional[str], metadata: Optional[Dict[str, Any]],
+        ended_card: Optional[_EndedTaskCard] = None,
     ) -> SendResult:
         """A final reply's text (rich, as any reply) and its files as ONE message; a text too long to
-        ride along, or an upload that fails, posts the text on its own and its files go into its thread."""
+        ride along, or an upload that fails, posts the text on its own and its files go into its thread.
+        An ``ended_card`` rides on top of that one message and is then deleted."""
         text = formatted if formatted and formatted.strip() else ""
         tag = (metadata or {}).get(MESSAGE_TAG)
         blocks = _tagged(self._maybe_blocks(content), tag) if text else None
         line_owner = self._send_line_owner(chat_id, thread_ts, metadata)
-        rides = _one_message_text(blocks, text, _one_message_max_bytes(self.config.extra))
+        max_bytes = _one_message_max_bytes(self.config.extra)
+        carrying = self._blocks_carrying_card(ended_card, blocks) if ended_card is not None else None
+        rides = _one_message_text(carrying, text, max_bytes) if carrying else None
+        if rides is None:
+            ended_card = None
+            rides = _one_message_text(blocks, text, max_bytes)
         sent = None
         if rides is not None:
             sent = await _upload_as_one_message(self._client_for(chat_id, metadata), chat_id, files, thread_ts, **rides)
+        if sent is not None and ended_card is not None:
+            await self._delete_carried_task_card(self._client_for(chat_id, metadata), chat_id, ended_card)
         if sent is not None:
             await self._notify_unsent(chat_id, sent["unsent"], thread_ts, metadata)
             self._remember_sent_files(chat_id, thread_ts, sent.get("files") or [], line_owner=line_owner)
