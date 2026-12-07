@@ -4,14 +4,12 @@ Their click stops that turn the way ``/stop`` does; anyone else's click changes 
 them privately who can stop it. The button leaves the card when the card ends.
 """
 
-import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from gateway.config import PlatformConfig
-from gateway.platforms.event import MessageEvent, MessageType
 from plugins.platforms.slack.adapter import TASK_CARD_STOP_ACTION, SlackAdapter
 
 STARTER, OTHER, TEAM = "U_STARTER", "U_OTHER", "T1"
@@ -63,8 +61,24 @@ def _adapter(slack, **extra):
     adapter._client_for = Mock(return_value=client)
     adapter._app = object()
     adapter._is_interactive_user_authorized = Mock(return_value=True)
-    adapter.handle_message = AsyncMock()
+    adapter.gateway_runner = Runner()
     return adapter
+
+
+class Runner:
+    """The gateway's side: sessions keyed by every field of their source, and its interrupt."""
+
+    def __init__(self):
+        self._running_agents = {}
+        self._interrupt_and_clear_session = AsyncMock()
+
+    @staticmethod
+    def _session_key_for_source(source):
+        return ":".join(str(part) for part in (
+            source.chat_type, source.scope_id, source.chat_id, source.thread_id, source.user_id))
+
+    def interrupted(self):
+        return [(call.args[0], call.args[1], call.kwargs) for call in self._interrupt_and_clear_session.await_args_list]
 
 
 def _buttons(payload):
@@ -79,9 +93,8 @@ def _click(user, card_ts, *, channel="C1", value="stop"):
 
 
 def _running(adapter, chat_type="group"):
-    event = MessageEvent(text="/stop", message_type=MessageType.COMMAND, source=adapter.build_source(
-        chat_id="C1", chat_type=chat_type, user_id=STARTER, thread_id="100.1", scope_id=TEAM))
-    adapter._active_sessions[adapter._event_session_key(event)] = asyncio.Event()
+    source = adapter.build_source(chat_id="C1", chat_type=chat_type, user_id=STARTER, thread_id="100.1", scope_id=TEAM)
+    adapter.gateway_runner._running_agents[adapter.gateway_runner._session_key_for_source(source)] = object()
 
 
 @pytest.mark.asyncio
@@ -143,16 +156,17 @@ async def test_switched_off_the_card_ends_as_before():
 
 @pytest.mark.asyncio
 async def test_the_starters_click_stops_their_running_turn_as_stop_does():
+    from gateway.run import _INTERRUPT_REASON_STOP
     slack = Slack()
     adapter = _adapter(slack)
     _running(adapter)
     await adapter.send_native_task_card_progress("C1", RUNNING, metadata=METADATA)
     await adapter._handle_task_card_stop_action(AsyncMock(), *_click(STARTER, "card-1"))
-    [event] = [call.args[0] for call in adapter.handle_message.await_args_list]
-    assert event.get_command() == "stop" and event.message_type == MessageType.COMMAND
-    assert (event.source.user_id, event.source.chat_id, event.source.thread_id) == (STARTER, "C1", "100.1")
-    assert adapter._event_session_key(event) in adapter._active_sessions
-    assert slack.of("chat.postEphemeral") == []
+    [(session_key, source, kwargs)] = adapter.gateway_runner.interrupted()
+    assert session_key in adapter.gateway_runner._running_agents
+    assert (source.user_id, source.chat_id, source.thread_id) == (STARTER, "C1", "100.1")
+    assert kwargs["interrupt_reason"] == _INTERRUPT_REASON_STOP
+    assert slack.of("chat.postEphemeral") == [] and slack.of("chat.postMessage") == []
 
 
 @pytest.mark.asyncio
@@ -162,8 +176,8 @@ async def test_in_a_direct_message_the_click_reaches_the_dm_session():
     _running(adapter, chat_type="dm")
     await adapter.send_native_task_card_progress("C1", RUNNING, metadata=METADATA)
     await adapter._handle_task_card_stop_action(AsyncMock(), *_click(STARTER, "card-1"))
-    [event] = [call.args[0] for call in adapter.handle_message.await_args_list]
-    assert event.source.chat_type == "dm" and adapter._event_session_key(event) in adapter._active_sessions
+    [(session_key, source, _kwargs)] = adapter.gateway_runner.interrupted()
+    assert source.chat_type == "dm" and session_key in adapter.gateway_runner._running_agents
 
 
 @pytest.mark.asyncio
@@ -173,7 +187,7 @@ async def test_someone_elses_click_stops_nothing_and_tells_only_them_who_can():
     _running(adapter)
     await adapter.send_native_task_card_progress("C1", RUNNING, metadata=METADATA)
     await adapter._handle_task_card_stop_action(AsyncMock(), *_click(OTHER, "card-1"))
-    adapter.handle_message.assert_not_awaited()
+    assert adapter.gateway_runner.interrupted() == []
     [notice] = slack.of("chat.postEphemeral")
     assert notice["user"] == OTHER and f"<@{STARTER}>" in notice["text"] and notice["thread_ts"] == "100.1"
     assert slack.of("chat.update") == []
@@ -186,7 +200,7 @@ async def test_a_click_on_an_ended_card_tells_the_clicker_there_is_nothing_to_st
     await adapter.send_native_task_card_progress("C1", DONE, metadata=METADATA)
     await adapter.stop_native_task_card_progress("C1", metadata=METADATA, title="Worked for 4s")
     await adapter._handle_task_card_stop_action(AsyncMock(), *_click(STARTER, "card-1"))
-    adapter.handle_message.assert_not_awaited()
+    assert adapter.gateway_runner.interrupted() == []
     [notice] = slack.of("chat.postEphemeral")
     assert notice["user"] == STARTER and "nothing to stop" in notice["text"]
 
@@ -197,7 +211,7 @@ async def test_a_card_whose_turn_is_no_longer_running_stops_nothing():
     adapter = _adapter(slack)
     await adapter.send_native_task_card_progress("C1", RUNNING, metadata=METADATA)
     await adapter._handle_task_card_stop_action(AsyncMock(), *_click(STARTER, "card-1"))
-    adapter.handle_message.assert_not_awaited()
+    assert adapter.gateway_runner.interrupted() == []
     assert "nothing to stop" in slack.of("chat.postEphemeral")[0]["text"]
 
 
@@ -210,9 +224,19 @@ async def test_the_clicked_message_decides_not_the_buttons_value():
     other_thread = {**METADATA, "thread_id": "200.2", "user_id": OTHER}
     await adapter.send_native_task_card_progress("C1", RUNNING, metadata=other_thread)
     await adapter._handle_task_card_stop_action(AsyncMock(), *_click(OTHER, "card-1", value="card-2"))
-    adapter.handle_message.assert_not_awaited()
+    assert adapter.gateway_runner.interrupted() == []
     await adapter._handle_task_card_stop_action(AsyncMock(), *_click(STARTER, "card-1", channel="C9"))
-    adapter.handle_message.assert_not_awaited()
+    assert adapter.gateway_runner.interrupted() == []
+
+
+@pytest.mark.asyncio
+async def test_without_a_gateway_to_interrupt_the_click_stops_nothing():
+    slack = Slack()
+    adapter = _adapter(slack)
+    adapter.gateway_runner = None
+    await adapter.send_native_task_card_progress("C1", RUNNING, metadata=METADATA)
+    await adapter._handle_task_card_stop_action(AsyncMock(), *_click(STARTER, "card-1"))
+    assert "nothing to stop" in slack.of("chat.postEphemeral")[0]["text"]
 
 
 @pytest.mark.asyncio
@@ -223,5 +247,5 @@ async def test_an_unauthorized_clicker_gets_nothing():
     _running(adapter)
     await adapter.send_native_task_card_progress("C1", RUNNING, metadata=METADATA)
     await adapter._handle_task_card_stop_action(AsyncMock(), *_click(STARTER, "card-1"))
-    adapter.handle_message.assert_not_awaited()
+    assert adapter.gateway_runner.interrupted() == []
     assert slack.of("chat.postEphemeral") == []

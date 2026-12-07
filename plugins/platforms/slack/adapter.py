@@ -2233,21 +2233,23 @@ class SlackAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.info("[Slack] Stop button not taken off task card %s: %s", stream.stream_ts, exc)
 
-    def _task_card_stop_event(self, stream: "_NativeTaskCardStream") -> Optional[MessageEvent]:
-        """``/stop`` from the card's starter in its thread, shaped as the running turn's session; None when no
-        turn of theirs runs there."""
+    def _running_task_card_turn(self, runner: Any, stream: "_NativeTaskCardStream") -> Optional[tuple[str, Any]]:
+        """The session key and source of the card starter's turn running in its thread, or None."""
+        session_key_for = getattr(runner, "_session_key_for_source", None)
+        running = getattr(runner, "_running_agents", None)
+        if not callable(session_key_for) or running is None:
+            return None
         for chat_type in ("group", "dm"):
             source = self.build_source(chat_id=stream.channel, chat_type=chat_type, user_id=stream.starter,
                                        thread_id=stream.thread_ts, scope_id=stream.team_id or None)
-            event = MessageEvent(text="/stop", message_type=MessageType.COMMAND, source=source,
-                                 metadata={"slack_team_id": stream.team_id, "slack_channel_id": stream.channel,
-                                           "slack_thread_ts": stream.thread_ts})
-            if self._event_session_key(event) in self._active_sessions:
-                return event
+            session_key = session_key_for(source)
+            if session_key in running:
+                return session_key, source
         return None
 
     async def _handle_task_card_stop_action(self, ack, body, action) -> None:
-        """A Stop click on a task card: the starter's stops their running turn; anyone else is told privately."""
+        """A Stop click on a task card: the starter's stops their running turn as ``/stop`` does (the gateway's
+        interrupt, which leaves the turn to end and close its card); anyone else is told privately."""
         started = await self._begin_interaction(ack, body, action, "task-card stop")
         if started is None:
             return
@@ -2261,14 +2263,19 @@ class SlackAdapter(BasePlatformAdapter):
             if notice:
                 await self.send_private_notice(channel_id, user_id, notice, metadata=notice_metadata)
             return
-        event = self._task_card_stop_event(stream) if stream is not None else None
-        if event is None:
+        runner = getattr(self, "gateway_runner", None)
+        interrupt = getattr(runner, "_interrupt_and_clear_session", None)
+        turn = self._running_task_card_turn(runner, stream) if stream is not None and callable(interrupt) else None
+        if turn is None:
             notice = self._task_card_extra_text("task_card_stop_ended_notice")
             if notice:
                 await self.send_private_notice(channel_id, user_id, notice, metadata=notice_metadata)
             return
+        from gateway.run import _INTERRUPT_REASON_STOP
+        session_key, source = turn
         logger.info("[Slack] Task card %s stopped by its starter", msg_ts)
-        await self.handle_message(event)
+        await interrupt(session_key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
+                        invalidation_reason="task_card_stop")
 
     def native_task_card_in_reply(self) -> bool:
         """``extra.task_card_in_reply``: the reply that follows an ended card in its thread and line, within
