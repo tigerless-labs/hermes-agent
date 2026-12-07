@@ -669,6 +669,7 @@ def _build_tasks_param_description() -> str:
 def _build_dynamic_schema_overrides() -> dict:
     """Per-call schema overrides (ToolEntry.dynamic_schema_overrides): every
     get_definitions() pass rewrites the descriptions to the user's actual limits."""
+    from tools.command_names import delegate_task_description
     from tools.delegate_tool_config import _get_independent_completions
 
     independent_completions = _get_independent_completions()
@@ -684,7 +685,8 @@ def _build_dynamic_schema_overrides() -> dict:
         }}
 
     return {
-        "description": _build_top_level_description(independent_completions=independent_completions),
+        "description": delegate_task_description(
+            _build_top_level_description(independent_completions=independent_completions)),
         "parameters": with_model_choice(overrides_params, _load_config()),
     }
 
