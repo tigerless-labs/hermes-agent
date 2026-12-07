@@ -61,3 +61,26 @@ def test_switched_off_every_caller_of_the_note_gets_none(tmp_path, off):
                                    session_history_empty=True, install_has_prior_sessions=False)
     assert note is None
     assert not config_path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("onboarding, noted", [({"first_contact_note": "off", "home_channel_prompt": "off"}, 0),
+                                              ({"home_channel_prompt": "off"}, 1)])
+async def test_on_a_real_empty_session_database_the_first_message_follows_the_switch(tmp_path, monkeypatch,
+                                                                                    onboarding, noted):
+    from gateway.session import SessionStore
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "managed"))
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    (tmp_path / "config.yaml").write_text(json.dumps({"onboarding": onboarding}))
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(platforms={Platform.SLACK: PlatformConfig(enabled=True, token="***")})
+    runner.session_store = SessionStore(tmp_path / "sessions", runner.config)
+    runner._deliver_platform_notice = AsyncMock()
+    source = SessionSource(platform=Platform.SLACK, chat_id="D1", chat_type="dm", user_id="U1")
+    runner.session_store.get_or_create_session(source)
+    assert not runner.session_store.has_any_sessions()
+    notes: list[str] = []
+    await runner._hmwa_first_contact_notes(source, [], notes)
+    assert len(notes) == noted
