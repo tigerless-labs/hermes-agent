@@ -19,15 +19,17 @@ from plugins.platforms.slack.adapter import SlackAdapter
 
 
 class SlowSlack:
-    """Fake Web API whose ``chat.stopStream`` waits until released; records the calls that finished."""
+    """Fake Web API that, once ``slow`` is set, waits on each call until released (the ending's Slack calls);
+    records the calls that finished."""
 
     def __init__(self):
+        self.slow = False
         self.stop_started = asyncio.Event()
         self.release = asyncio.Event()
         self.finished = []
 
     async def api_call(self, method, *, json):
-        if method == "chat.stopStream":
+        if self.slow:
             self.stop_started.set()
             await self.release.wait()
         self.finished.append((method, dict(json)))
@@ -35,7 +37,8 @@ class SlowSlack:
 
 
 def _adapter(slack, outlives):
-    extra = {"native_task_cards": True, "task_card_stopped_title": "Stopped after {duration}"}
+    extra = {"native_task_cards": True, "task_card_close_open_tasks": True,
+             "task_card_done_title": "Worked for {duration}", "task_card_stopped_title": "Stopped after {duration}"}
     if outlives is not None:
         extra["task_card_end_outlives_cancel"] = outlives
     adapter = SlackAdapter(PlatformConfig(extra=extra))
@@ -58,10 +61,12 @@ async def _stopped_mid_close(outlives):
     card_task = asyncio.create_task(TurnRunner(None, ctx)._send_native_task_card_progress(adapter))
     while not any(method == "chat.appendStream" for method, _ in slack.finished):
         await asyncio.sleep(0.01)
+    slack.slow = True
     agent.is_interrupted, current[0] = True, False
     await asyncio.wait_for(slack.stop_started.wait(), 2)
     card_task.cancel()
     await asyncio.sleep(0)
+    agent.is_interrupted = False
     slack.release.set()
     with pytest.raises(asyncio.CancelledError):
         await card_task

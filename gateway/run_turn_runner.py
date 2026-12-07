@@ -570,14 +570,15 @@ class TurnRunner:
             if self._task_card_drain(st) and ctx._run_still_current() and not self._agent_interrupted():
                 await self._task_card_publish(st)
         finally:
-            ending = self._end_task_card(adapter, st, started)
             outlives = getattr(adapter, "native_task_card_end_outlives_cancel", None)
             if callable(outlives) and outlives():
-                await _outliving_cancel(ending)
+                await _outliving_cancel(self._end_task_card(adapter, st, started, self._task_card_final_title(adapter, started)))
             else:
-                await ending
+                await self._end_task_card(adapter, st, started)
 
-    async def _end_task_card(self, adapter, st, started: float) -> None:
+    async def _end_task_card(self, adapter, st, started: float, final_title: Optional[dict[str, str]] = None) -> None:
+        """``final_title`` read when the card started ending: a turn that follows a stop clears the agent's
+        interrupt before this ends (``extra.task_card_end_outlives_cancel``)."""
         ctx = self._ctx
         await self._task_card_close_open_tasks(st)
         if hasattr(adapter, "stop_native_task_card_progress"):
@@ -586,7 +587,7 @@ class TurnRunner:
             try:
                 await adapter.stop_native_task_card_progress(
                     ctx.source.chat_id, reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata,
-                    **self._task_card_final_title(adapter, started),
+                    **(final_title if final_title is not None else self._task_card_final_title(adapter, started)),
                 )
             except asyncio.CancelledError:
                 raise
