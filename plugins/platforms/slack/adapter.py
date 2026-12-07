@@ -2289,8 +2289,14 @@ class SlackAdapter(BasePlatformAdapter):
         valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0
         return float(raw) if valid else float(_TASK_CARD_IN_REPLY_SECONDS)
 
+    def _is_stopped_title(self, title: str) -> bool:
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        lead = str(extra.get("task_card_stopped_title") or "").split("{duration}")[0]
+        return bool(lead) and title.startswith(lead)
+
     def _keep_ended_task_card(self, key: tuple, stream: "_NativeTaskCardStream", title: str) -> None:
-        if not (title and stream.stream_ts and self.native_task_card_in_reply()):
+        """A stopped turn sends no reply, so only a card that ended otherwise waits for one."""
+        if not (title and stream.stream_ts and self.native_task_card_in_reply()) or self._is_stopped_title(title):
             return
         now = time.monotonic()
         limit = self._task_card_in_reply_seconds()
