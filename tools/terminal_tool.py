@@ -1650,9 +1650,11 @@ def _handle_terminal(args, **kw):
 
 
 def _terminal_schema_overrides() -> dict:
+    from tools.command_names import terminal_overrides
     from tools.terminal_wait import schema_overrides
 
-    return schema_overrides(TERMINAL_TOOL_DESCRIPTION, TERMINAL_SCHEMA["parameters"])
+    return terminal_overrides(schema_overrides(TERMINAL_TOOL_DESCRIPTION, TERMINAL_SCHEMA["parameters"]),
+                              TERMINAL_SCHEMA["parameters"])
 
 
 registry.register(
