@@ -37,6 +37,17 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
+_OUTLIVING_ENDINGS: set[asyncio.Task] = set()
+
+
+async def _outliving_cancel(ending) -> None:
+    """Await ``ending`` in its own task: a cancel of the caller leaves it running to completion
+    (``extra.task_card_end_outlives_cancel``)."""
+    task = asyncio.ensure_future(ending)
+    _OUTLIVING_ENDINGS.add(task)
+    task.add_done_callback(_OUTLIVING_ENDINGS.discard)
+    await asyncio.shield(task)
+
 # Consecutive turns a session's persisted transcript may lag its live cached history before
 # _load_turn_history escalates the lag line from WARNING to ERROR (#114266: 11 days of WARNING).
 _TRANSCRIPT_LAG_ESCALATION_TURNS = 3
@@ -559,19 +570,29 @@ class TurnRunner:
             if self._task_card_drain(st) and ctx._run_still_current() and not self._agent_interrupted():
                 await self._task_card_publish(st)
         finally:
-            await self._task_card_close_open_tasks(st)
-            if hasattr(adapter, "stop_native_task_card_progress"):
-                # Best-effort on the turn-cleanup path: an escaping transport exception would skip
-                # final-delivery logic (cleanup awaits catch only CancelledError).
-                try:
-                    await adapter.stop_native_task_card_progress(
-                        ctx.source.chat_id, reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata,
-                        **self._task_card_final_title(adapter, started),
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.debug("task-card stop failed during turn cleanup", exc_info=True)
+            outlives = getattr(adapter, "native_task_card_end_outlives_cancel", None)
+            if callable(outlives) and outlives():
+                await _outliving_cancel(self._end_task_card(adapter, st, started, self._task_card_final_title(adapter, started)))
+            else:
+                await self._end_task_card(adapter, st, started)
+
+    async def _end_task_card(self, adapter, st, started: float, final_title: Optional[dict[str, str]] = None) -> None:
+        """``final_title`` read when the card started ending: a turn that follows a stop clears the agent's
+        interrupt before this ends (``extra.task_card_end_outlives_cancel``)."""
+        ctx = self._ctx
+        await self._task_card_close_open_tasks(st)
+        if hasattr(adapter, "stop_native_task_card_progress"):
+            # Best-effort on the turn-cleanup path: an escaping transport exception would skip
+            # final-delivery logic (cleanup awaits catch only CancelledError).
+            try:
+                await adapter.stop_native_task_card_progress(
+                    ctx.source.chat_id, reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata,
+                    **(final_title if final_title is not None else self._task_card_final_title(adapter, started)),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("task-card stop failed during turn cleanup", exc_info=True)
 
     # ── editable progress bubbles (progress-queue drain) ────────────────────────────────────
 

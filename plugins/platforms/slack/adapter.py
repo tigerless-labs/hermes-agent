@@ -363,6 +363,8 @@ class _NativeTaskCardStream:
     stopped: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_tasks: list[dict[str, Any]] = field(default_factory=list)
+    starter: str = ""
+    stop_button: bool = False
 
 
 @dataclass
@@ -375,6 +377,8 @@ class _EndedTaskCard:
 
 
 _TASK_CARD_IN_REPLY_SECONDS = 60
+TASK_CARD_STOP_ACTION = "hermes_task_card_stop"
+_SLACK_BUTTON_TEXT_LIMIT = 75
 _SLACK_BLOCKS_PER_MESSAGE = 50
 _SLACK_SECTION_TEXT_LIMIT = 3000
 
@@ -1772,6 +1776,7 @@ class SlackAdapter(BasePlatformAdapter):
         for _action_id in self._CONFIRM_CHOICES:
             self._app.action(_action_id)(self._handle_slash_confirm_action)
         self._app.action("hermes_feedback")(self._handle_feedback_action)
+        self._app.action(TASK_CARD_STOP_ACTION)(self._handle_task_card_stop_action)
         # Clarify buttons (tools/clarify_gateway.py); indexed action IDs because
         # Block Kit requires unique IDs within an actions block.
         self._app.action(re.compile(r"^hermes_clarify_choice_\d+$"))(self._handle_clarify_action)
@@ -2217,6 +2222,73 @@ class SlackAdapter(BasePlatformAdapter):
         extra = self.config.extra if isinstance(self.config.extra, dict) else {}
         return self._truthy_config(extra.get("task_card_replace_sealed", False))
 
+    def _task_card_extra_text(self, key: str) -> str:
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        value = extra.get(key)
+        return value.strip() if isinstance(value, str) else ""
+
+    def _task_card_stop_chunk(self, stream: "_NativeTaskCardStream") -> Optional[dict[str, Any]]:
+        """``extra.task_card_stop_label``: the Stop button a card opens with, for the person whose turn it is."""
+        label = self._task_card_extra_text("task_card_stop_label")
+        if not (label and stream.starter):
+            return None
+        stream.stop_button = True
+        return {"type": "blocks", "blocks": [{"type": "actions", "block_id": TASK_CARD_STOP_ACTION, "elements": [{
+            "type": "button", "action_id": TASK_CARD_STOP_ACTION, "value": "stop",
+            "text": {"type": "plain_text", "text": label[:_SLACK_BUTTON_TEXT_LIMIT]}}]}]}
+
+    async def _drop_task_card_stop_button(self, client, stream: "_NativeTaskCardStream", title: str) -> None:
+        shown_title = title or self.native_task_card_title()
+        try:
+            await client.chat_update(channel=stream.channel, ts=stream.stream_ts, text=shown_title,
+                                     blocks=[_ended_card_plan(shown_title, stream.last_tasks)])
+        except Exception as exc:
+            logger.info("[Slack] Stop button not taken off task card %s: %s", stream.stream_ts, exc)
+
+    def _running_task_card_turn(self, runner: Any, stream: "_NativeTaskCardStream") -> Optional[tuple[str, Any]]:
+        """The session key and source of the card starter's turn running in its thread, or None."""
+        session_key_for = getattr(runner, "_session_key_for_source", None)
+        running = getattr(runner, "_running_agents", None)
+        if not callable(session_key_for) or running is None:
+            return None
+        for chat_type in ("group", "dm"):
+            source = self.build_source(chat_id=stream.channel, chat_type=chat_type, user_id=stream.starter,
+                                       thread_id=stream.thread_ts, scope_id=stream.team_id or None)
+            session_key = session_key_for(source)
+            if session_key in running:
+                return session_key, source
+        return None
+
+    async def _handle_task_card_stop_action(self, ack, body, action) -> None:
+        """A Stop click on a task card: the starter's stops their running turn as ``/stop`` does (the gateway's
+        interrupt, which leaves the turn to end and close its card); anyone else is told privately."""
+        started = await self._begin_interaction(ack, body, action, "task-card stop")
+        if started is None:
+            return
+        _team_id, _action_id, _value, message, msg_ts, channel_id, _user_name, user_id = started
+        stream = next((card for card in self._native_task_card_streams.values()
+                       if card.channel == channel_id and card.stream_ts == msg_ts and not card.stopped), None)
+        thread_ts = (stream.thread_ts if stream else None) or message.get("thread_ts")
+        notice_metadata = {"thread_id": thread_ts} if thread_ts else None
+        if stream is not None and user_id != stream.starter:
+            notice = self._task_card_extra_text("task_card_stop_others_notice").replace("{user}", stream.starter)
+            if notice:
+                await self.send_private_notice(channel_id, user_id, notice, metadata=notice_metadata)
+            return
+        runner = getattr(self, "gateway_runner", None)
+        interrupt = getattr(runner, "_interrupt_and_clear_session", None)
+        turn = self._running_task_card_turn(runner, stream) if stream is not None and callable(interrupt) else None
+        if turn is None:
+            notice = self._task_card_extra_text("task_card_stop_ended_notice")
+            if notice:
+                await self.send_private_notice(channel_id, user_id, notice, metadata=notice_metadata)
+            return
+        from gateway.run import _INTERRUPT_REASON_STOP
+        session_key, source = turn
+        logger.info("[Slack] Task card %s stopped by its starter", msg_ts)
+        await interrupt(session_key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
+                        invalidation_reason="task_card_stop")
+
     def native_task_card_in_reply(self) -> bool:
         """``extra.task_card_in_reply``: the reply that follows an ended card in its thread and line, within
         ``extra.task_card_in_reply_seconds``, goes out with the card's plan on top, and the card is deleted."""
@@ -2323,6 +2395,12 @@ class SlackAdapter(BasePlatformAdapter):
             "channel": stream.channel, "ts": stream.stream_ts, "chunks": [title_chunk, *stream.last_tasks]})
         await self._delete_sealed_task_card(client, stream.channel, sealed_ts)
 
+    def native_task_card_end_outlives_cancel(self) -> bool:
+        """``extra.task_card_end_outlives_cancel``: a stopped turn's card finishes ending (open tasks closed, end
+        title) even when the turn's cleanup cancels the card task while it ends."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return self._truthy_config(extra.get("task_card_end_outlives_cancel", False))
+
     def native_task_card_closes_open_tasks(self) -> bool:
         """``extra.task_card_close_open_tasks``: a task still running when the card ends goes out closed."""
         extra = self.config.extra if isinstance(self.config.extra, dict) else {}
@@ -2370,7 +2448,8 @@ class SlackAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="No Slack thread target")
         stream = self._native_task_card_streams.get(key)
         if stream is None or stream.stopped:
-            stream = _NativeTaskCardStream(team_id=key[0], channel=chat_id, thread_ts=key[2])
+            stream = _NativeTaskCardStream(team_id=key[0], channel=chat_id, thread_ts=key[2],
+                                           starter=str((metadata or {}).get("user_id") or ""))
             # No await between lookup and assignment, so racers share this lock.
             self._native_task_card_streams[key] = stream
             self._ended_task_cards.pop(key, None)
@@ -2379,16 +2458,20 @@ class SlackAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error="Progress stream already stopped")
             try:
                 client = self._get_client(chat_id, team_id=stream.team_id)
-                if not stream.stream_ts:
+                opening = not stream.stream_ts
+                if opening:
                     await self._start_native_task_card_stream(client, stream, metadata)
                 chunks: list[dict[str, Any]] = [{"type": "plan_update", "title": str(title)[:256]}]
                 chunks.extend(self._task_card_chunk(task) for task in tasks)
+                stop_chunk = self._task_card_stop_chunk(stream)
+                opening_chunks = [stop_chunk] if stop_chunk else []
                 # chunks-only: Slack rejects markdown_text alongside chunks
                 # (cannot_provide_both_markdown_text_and_chunks, #87743); the gateway owns
                 # the editable-text fallback rail that fallback_text feeds when this call fails.
                 try:
-                    await client.api_call(
-                        "chat.appendStream", json={"channel": chat_id, "ts": stream.stream_ts, "chunks": chunks})
+                    await client.api_call("chat.appendStream", json={
+                        "channel": chat_id, "ts": stream.stream_ts,
+                        "chunks": chunks + (opening_chunks if opening else [])})
                     stream.last_tasks = chunks[1:]
                 except Exception as exc:
                     if not _slack_error_is(exc, "message_not_in_streaming_state"):
@@ -2406,8 +2489,8 @@ class SlackAdapter(BasePlatformAdapter):
                     sealed_ts = stream.stream_ts
                     stream.stream_ts = ""
                     await self._start_native_task_card_stream(client, stream, metadata)
-                    await client.api_call(
-                        "chat.appendStream", json={"channel": chat_id, "ts": stream.stream_ts, "chunks": chunks})
+                    await client.api_call("chat.appendStream", json={
+                        "channel": chat_id, "ts": stream.stream_ts, "chunks": chunks + opening_chunks})
                     stream.last_tasks = chunks[1:]
                     await self._delete_sealed_task_card(client, chat_id, sealed_ts)
                 return SendResult(success=True, message_id=stream.stream_ts)
@@ -2467,6 +2550,8 @@ class SlackAdapter(BasePlatformAdapter):
                                 and self.native_task_card_replaces_sealed()):
                             raise
                         await self._end_sealed_task_card_anew(client, stream, payload["chunks"][0], metadata)
+                    if stream.stop_button:
+                        await self._drop_task_card_stop_button(client, stream, title)
                     self._keep_ended_task_card(key, stream, title)
             except Exception as exc:  # pragma: no cover - defensive logging
                 logger.debug("[Slack] Native task-card stopStream failed: %s", exc)
