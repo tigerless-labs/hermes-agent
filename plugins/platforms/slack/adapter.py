@@ -2370,6 +2370,12 @@ class SlackAdapter(BasePlatformAdapter):
             "channel": stream.channel, "ts": stream.stream_ts, "chunks": [title_chunk, *stream.last_tasks]})
         await self._delete_sealed_task_card(client, stream.channel, sealed_ts)
 
+    def native_task_card_end_outlives_cancel(self) -> bool:
+        """``extra.task_card_end_outlives_cancel``: a stopped turn's card finishes ending (open tasks closed, end
+        title) even when the turn's cleanup cancels the card task while it ends."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return self._truthy_config(extra.get("task_card_end_outlives_cancel", False))
+
     def native_task_card_closes_open_tasks(self) -> bool:
         """``extra.task_card_close_open_tasks``: a task still running when the card ends goes out closed."""
         extra = self.config.extra if isinstance(self.config.extra, dict) else {}
