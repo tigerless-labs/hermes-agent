@@ -246,3 +246,24 @@ async def test_a_failed_upload_keeps_the_card(tmp_path):
     await _ended_turn(adapter)
     await adapter.send("C1", "The table is attached.", metadata={**METADATA, "final_text_files": [str(path)]})
     assert slack.deleted() == []
+
+
+@pytest.mark.asyncio
+async def test_a_new_message_in_the_line_drops_a_card_whose_turn_ended_without_a_reply():
+    slack = Slack()
+    adapter = _adapter(slack)
+    adapter._app = SimpleNamespace(client=SimpleNamespace(
+        users_info=AsyncMock(return_value={"user": {"is_bot": False, "profile": {"display_name": "Ryan"}}}),
+        conversations_replies=AsyncMock(return_value={"ok": True, "messages": []})))
+    adapter._bot_user_id = "U_BOT"
+    adapter._running = True
+    adapter.handle_message = AsyncMock()
+    adapter._reactions_enabled = Mock(return_value=False)
+    dm_thread = {"thread_id": "100.1"}
+    await adapter.send_native_task_card_progress("D1", DONE, metadata=dm_thread)
+    await adapter.stop_native_task_card_progress("D1", metadata=dm_thread, title="Stopped after 3s")
+    await adapter._handle_slack_message({
+        "type": "message", "user": "U1", "channel": "D1", "channel_type": "im", "ts": "100.5",
+        "thread_ts": "100.1", "text": "where did it stop?"})
+    await adapter.send("D1", "It stopped at the terminal command.", metadata=dm_thread)
+    assert not _plan(slack.posted()[-1]) and slack.deleted() == []
