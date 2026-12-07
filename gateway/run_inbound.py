@@ -712,7 +712,8 @@ class GatewayInboundMixin(GatewayPluginInjectionMixin):
             if event.get_command() == "stop":  # force-clean the sentinel so the session is unlocked
                 self._release_running_agent_state(_quick_key)
                 logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
-                return EphemeralReply(t("gateway.stop.force_stopped_pending"))
+                from gateway.stop_reply import stopped_reply
+                return stopped_reply(self, source, t("gateway.stop.force_stopped_pending"))
             self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
             return None
         if self._draining:
