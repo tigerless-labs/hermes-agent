@@ -161,6 +161,8 @@ def first_contact_turn_note(
     """
     if not session_history_empty or install_has_prior_sessions or onboarding_run_active:
         return None
+    if not first_contact_note_enabled(config):
+        return None
     try:
         if (
             profile_build_mode(config) == "ask"
@@ -172,6 +174,13 @@ def first_contact_turn_note(
     except Exception as e:
         logger.debug("first_contact_turn_note failed, using plain intro: %s", e)
         return PLAIN_INTRO_NOTE
+
+
+def first_contact_note_enabled(config: Mapping[str, Any]) -> bool:
+    """``config.onboarding.first_contact_note``: ``"off"`` (or ``false``) answers the install's
+    first-ever message like any other (no intro, no profile-build offer); anything else keeps the note."""
+    mode = _onboarding_section(config).get("first_contact_note")
+    return not (mode is False or (isinstance(mode, str) and mode.strip().lower() == "off"))
 
 
 def home_channel_prompt_enabled(config: Mapping[str, Any]) -> bool:
@@ -245,6 +254,7 @@ __all__ = [
     "busy_input_hint_cli",
     "busy_input_hint_gateway",
     "detect_openclaw_residue",
+    "first_contact_note_enabled",
     "first_contact_turn_note",
     "is_seen",
     "mark_seen",
