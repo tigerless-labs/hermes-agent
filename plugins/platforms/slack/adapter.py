@@ -3457,8 +3457,56 @@ class SlackAdapter(BasePlatformAdapter):
                 str(p).strip() for p in parts if str(p).strip())
         return cached
 
+    def _app_posts_by_people(self) -> bool:
+        """``extra.app_posts_by_people``: a post Slack stamped with the sending app (a user-token
+        ``chat.postMessage``) is its author's once ``users.info`` says that author is a person."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return self._truthy_config(extra.get("app_posts_by_people", False))
+
+    def _app_stamped_author(self, event: dict) -> Optional[tuple[str, str]]:
+        """``(team, user)`` of a post an app stamped that could be a person's, else None: has an
+        author who is not our own bot user, and is not a ``bot_message``."""
+        if not self._app_posts_by_people() or event.get("subtype") == "bot_message":
+            return None
+        user = event.get("user")
+        if not isinstance(user, str) or not user:
+            return None
+        if not (event.get("bot_id") or event.get("bot_profile")
+                or (event.get("app_id") and not event.get("client_msg_id"))):
+            return None
+        team = str(event.get("team") or event.get("team_id") or "")
+        own = getattr(self, "_team_bot_user_ids", {}).get(team) or getattr(self, "_bot_user_id", None)
+        if user == own or user in getattr(self, "_team_bot_user_ids", {}).values():
+            return None
+        return team, user
+
+    async def _learn_app_post_author(self, event: dict) -> None:
+        """Ask ``users.info`` who wrote an app-stamped post and remember a person. Only a positive
+        answer is kept: a failed or empty lookup leaves the post a bot's (unlike
+        :meth:`_resolve_user_is_bot`, which fails open)."""
+        author = self._app_stamped_author(event)
+        people = self.__dict__.setdefault("_app_post_people", set())
+        if author is None or author in people or not getattr(self, "_app", None):
+            return
+        team, user = author
+        try:
+            payload = await self._users_info_payload(user, event.get("channel", ""), team)
+            member = payload.get("user") if isinstance(payload, dict) else None
+            if not isinstance(member, dict) or member.get("id") != user or member.get("deleted"):
+                return
+            _, is_bot = self._parse_users_info(payload, user)
+        except Exception as e:
+            logger.debug("[Slack] users.info author check failed for %s: %s", user, e)
+            return
+        if not is_bot:
+            if len(people) >= self._USER_NAME_CACHE_MAX:
+                people.clear()
+            people.add(author)
+
     def _event_declares_bot_sender(self, event: dict) -> bool:
         """Return True when the Slack event itself identifies a bot sender."""
+        if self._app_stamped_author(event) in self.__dict__.get("_app_post_people", ()):
+            return False
         if event.get("bot_id") or event.get("bot_profile") or event.get("subtype") == "bot_message":
             return True
         profile = event.get("user_profile")
@@ -5169,6 +5217,7 @@ class SlackAdapter(BasePlatformAdapter):
         @mentioning us, ``all`` accepts — own posts always drop (echo loops). Unlabeled events
         without ``client_msg_id`` are probed via users.info (humans carry it, stray bots don't)."""
         msg_user = event.get("user", "")
+        await self._learn_app_post_author(event)
         sender_is_bot = self._event_declares_bot_sender(event)
         if not sender_is_bot and msg_user and not event.get("client_msg_id"):
             sender_is_bot = await self._resolve_user_is_bot(
