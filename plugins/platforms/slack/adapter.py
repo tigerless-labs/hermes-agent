@@ -2226,6 +2226,13 @@ class SlackAdapter(BasePlatformAdapter):
             kept_key: card for kept_key, card in self._ended_task_cards.items() if now - card.ended_at <= limit}
         self._ended_task_cards[key] = _EndedTaskCard(stream.stream_ts, _ended_card_plan(title, stream.last_tasks), now)
 
+    def _drop_ended_task_card(self, team_id: str, channel_id: str, thread_ts: Optional[str], line_owner: str) -> None:
+        """A person's new message in a line starts another turn: a card that ended there without a reply is
+        no longer carried by the next one."""
+        thread_key = self._workspace_thread_key(team_id, channel_id, str(thread_ts or "")) if self._ended_task_cards else None
+        if thread_key is not None:
+            self._ended_task_cards.pop((*thread_key, line_owner) if line_owner else thread_key, None)
+
     def _take_ended_task_card(
         self, chat_id: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]]
     ) -> Optional[_EndedTaskCard]:
@@ -5182,6 +5189,8 @@ class SlackAdapter(BasePlatformAdapter):
         _claim_ts = str(event.get("ts") or "")
         if _claim_ts:
             self._remember_processed_message_ts(_claim_ts)
+        self._drop_ended_task_card(
+            team_id, channel_id, thread_ts, self._thread_line_owner(channel_id, thread_ts, user_id, team_id, is_dm=is_dm))
         if is_mentioned:
             text, original_text, command_probe_text, is_command_text = self._apply_bot_mention(
                 text, original_text, command_probe_text, is_command_text, bot_uid, thread_ts,
