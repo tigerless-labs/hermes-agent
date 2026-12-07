@@ -1336,6 +1336,8 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
                 agent._memory_enabled = agent._memory_enabled and partition.notes
                 agent._user_profile_enabled = agent._user_profile_enabled and partition.profile
             agent._memory_nudge_interval = int(mem_config.get("nudge_interval", 10))
+            agent._memory_change_notice = is_truthy_value(mem_config.get("change_notice"), default=False)
+            agent._memory_turn_reminder = str(mem_config.get("turn_reminder") or "").strip()
             if agent._memory_enabled or agent._user_profile_enabled:
                 agent._memory_store = MemoryStore(
                     memory_char_limit=mem_config.get("memory_char_limit", 2200),

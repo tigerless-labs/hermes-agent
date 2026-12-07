@@ -140,14 +140,16 @@ def _session_search(agent, args: dict, ctx: InlineToolContext) -> Any:
 
 
 def _memory(agent, args: dict, ctx: InlineToolContext) -> Any:
-    result = _call_tool(
-        "tools.memory_tool", "memory_tool", args,
-        (
-            ("action", "action"), ("target", "target"), ("content", "content"),
-            ("old_text", "old_text"), ("new_text", "new_text"), ("operations", "operations"),
-        ),
-        store=agent._memory_store,
-    )
+    from agent.memory_change_note import own_memory_write
+    with own_memory_write(agent):
+        result = _call_tool(
+            "tools.memory_tool", "memory_tool", args,
+            (
+                ("action", "action"), ("target", "target"), ("content", "content"),
+                ("old_text", "old_text"), ("new_text", "new_text"), ("operations", "operations"),
+            ),
+            store=agent._memory_store,
+        )
     # Mirror built-in memory writes to external providers; gating lives in
     # MemoryManager.notify_memory_tool_write.
     if agent._memory_manager:

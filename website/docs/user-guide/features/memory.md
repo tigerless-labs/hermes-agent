@@ -369,6 +369,28 @@ memory:
 
 It wins over `partition_by_chat` when both are on; `memory_enabled` and `user_profile_enabled` still narrow it.
 
+## Telling a running conversation about memory changed elsewhere (`change_notice`, `turn_reminder`)
+
+A conversation keeps the memory snapshot in its system prompt for its whole life (a continuing session
+restores the stored prompt verbatim), so a preference saved in another chat only reaches it at the next
+compaction. Two switches close that gap without touching the prompt:
+
+```yaml
+memory:
+  change_notice: true
+  turn_reminder: "Before you reply, follow the preferences and habits recorded in this person's memory."
+```
+
+- `change_notice`: at the start of each turn the memory files (and a group chat's read-only notes) are
+  compared with what the session has been told; any difference rides that turn's message as a note
+  naming the file and the entries removed and added. Writes made by the conversation's own memory tool
+  count as told; a background review's writes are told. What a session has been told is recorded in the
+  session DB, so a rebuilt agent does not repeat a note; a rebuilt prompt (compaction) starts again from
+  what it carries. New entries in a note pass the same threat scan as the system prompt.
+- `turn_reminder`: one sentence added to every turn while built-in memory is on; empty means none.
+
+Both are off by default, and with them off nothing changes.
+
 ## Controlling memory writes (`write_approval`)
 
 By default the agent saves memory freely — including from the background
