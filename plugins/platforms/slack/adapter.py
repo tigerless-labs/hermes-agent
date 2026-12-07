@@ -4943,15 +4943,16 @@ class SlackAdapter(BasePlatformAdapter):
         if not template or not isinstance(current, dict) or not self._change_carries_new_edit(event):
             return False
         original_ts = str(current.get("ts") or "")
-        if not original_ts or original_ts not in self._processed_message_ts:
+        remembered = original_ts in self._processed_message_ts
+        if not original_ts or not (remembered or self._handed_messages_kept()):
             return False
         author = str(current.get("user") or "")
         if not author or author == self._bot_user_id or self._event_declares_bot_sender(current):
-            return True
+            return remembered
         team_id = self._event_team_id(event, payload)
         channel_id = str(event.get("channel") or current.get("channel") or "")
         edit_id = str(event.get("event_ts") or event.get("ts") or "")
-        if edit_id and self._dedup.is_duplicate(self._workspace_event_id(team_id, f"{edit_id}:edit")):
+        if remembered and edit_id and self._dedup.is_duplicate(self._workspace_event_id(team_id, f"{edit_id}:edit")):
             return True
         channel_type = event.get("channel_type", "") or ("im" if channel_id.startswith("D") else "")
         is_dm = channel_type == "im" if self._slack_thread_lines() else channel_type in {"im", "mpim"}
@@ -4963,7 +4964,15 @@ class SlackAdapter(BasePlatformAdapter):
             chat_id=channel_id, chat_type="dm" if is_dm else "group", user_id=author,
             user_name=await self._resolve_user_name(author, chat_id=channel_id, team_id=team_id),
             thread_id=thread_ts, scope_id=team_id or None, message_id=original_ts)
-        latest = self._latest_handed.get((team_id, channel_id, str(thread_ts or ""), author)) == original_ts
+        latest_handed = self._latest_handed.get((team_id, channel_id, str(thread_ts or ""), author))
+        if not remembered:
+            kept = await self._kept_handed_messages(source)
+            if original_ts not in kept:
+                return False
+            if edit_id and self._dedup.is_duplicate(self._workspace_event_id(team_id, f"{edit_id}:edit")):
+                return True
+            latest_handed = latest_handed or kept[-1]
+        latest = latest_handed == original_ts
         try:
             fresh = time.time() - float(original_ts) <= self._edited_message_steer_seconds()
         except ValueError:
@@ -4978,19 +4987,64 @@ class SlackAdapter(BasePlatformAdapter):
             await self._keep_line_note(source, note)
         return True
 
-    async def _keep_line_note(self, source: Any, note: str) -> None:
+    def _line_store(self) -> tuple[Any, Any]:
+        """The gateway's session-key builder and session DB, where a line's notes and handed messages are kept."""
         runner = getattr(self, "gateway_runner", None)
         session_key_for = getattr(runner, "_session_key_for_source", None)
         session_db = getattr(runner, "_session_db", None)
         session_db = getattr(session_db, "_db", None) or session_db
-        if not callable(session_key_for) or not hasattr(session_db, "set_meta"):
+        usable = callable(session_key_for) and hasattr(session_db, "set_meta")
+        return (session_key_for, session_db) if usable else (None, None)
+
+    async def _keep_line_note(self, source: Any, note: str) -> None:
+        session_key_for, session_db = self._line_store()
+        if session_db is None:
             logger.info("[Slack] An edit of an earlier message has no session store to wait in")
             return
-        from agent.line_notes import keep_line_note
+        from agent.line_notes import chat_note_key, keep_chat_note, keep_line_note
         try:
             await asyncio.to_thread(keep_line_note, session_db, session_key_for(source), note)
+            if self._edited_message_note_in_background_turns() and chat_note_key(source):
+                await asyncio.to_thread(keep_chat_note, session_db, chat_note_key(source), note)
         except Exception:
             logger.warning("[Slack] An edit of an earlier message was not kept for the next turn", exc_info=True)
+
+    def _handed_messages_kept(self) -> bool:
+        """``extra.handed_messages_kept``: each line's latest handed messages are kept in the session DB,
+        so an edit after a restart is still told from a new message (with ``extra.edited_message_note``)."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return bool(self._extra_text("edited_message_note")) and self._truthy_config(
+            extra.get("handed_messages_kept", False))
+
+    def _edited_message_note_in_background_turns(self) -> bool:
+        """``extra.edited_message_note_in_background_turns``: an earlier message's edit is also kept under
+        the chat and its author, for that person's next background turn there (``agent.line_notes``)."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return self._truthy_config(extra.get("edited_message_note_in_background_turns", False))
+
+    async def _keep_handed_message(
+        self, team_id: str, channel_id: str, thread_ts: Optional[str], user_id: str, ts: str, *, is_dm: bool) -> None:
+        session_key_for, session_db = self._line_store() if self._handed_messages_kept() and user_id else (None, None)
+        if session_db is None:
+            return
+        from agent.line_notes import keep_handed_message
+        source = self.build_source(chat_id=channel_id, chat_type="dm" if is_dm else "group", user_id=user_id,
+                                   thread_id=thread_ts, scope_id=team_id or None)
+        try:
+            await asyncio.to_thread(keep_handed_message, session_db, session_key_for(source), ts)
+        except Exception:
+            logger.warning("[Slack] A handed message was not recorded for its line", exc_info=True)
+
+    async def _kept_handed_messages(self, source: Any) -> list[str]:
+        session_key_for, session_db = self._line_store()
+        if session_db is None:
+            return []
+        from agent.line_notes import handed_messages
+        try:
+            return await asyncio.to_thread(handed_messages, session_db, session_key_for(source))
+        except Exception:
+            logger.warning("[Slack] A line's handed messages could not be read", exc_info=True)
+            return []
 
     @staticmethod
     def _change_carries_new_edit(event: dict) -> bool:
@@ -5428,6 +5482,7 @@ class SlackAdapter(BasePlatformAdapter):
         if _claim_ts:
             self._remember_processed_message_ts(_claim_ts)
             self._note_handed_message(team_id, channel_id, thread_ts, user_id, _claim_ts)
+            await self._keep_handed_message(team_id, channel_id, thread_ts, user_id, _claim_ts, is_dm=is_dm)
         self._drop_ended_task_card(
             team_id, channel_id, thread_ts, self._thread_line_owner(channel_id, thread_ts, user_id, team_id, is_dm=is_dm))
         if is_mentioned:
