@@ -25,6 +25,7 @@ from agent.message_content import flatten_message_text
 from agent.plugin_live_notes import pop_plugin_notices
 from agent.skills_index_delta import stage_skills_index_note
 from agent.memory_change_note import memory_turn_reminder, stage_memory_change_note
+from agent.line_notes import take_line_notes
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, stamp_message_timestamp
 from agent.model_metadata import (
     estimate_messages_tokens_rough,
@@ -884,7 +885,7 @@ def _merge_gateway_notes(
         part for part in (consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
                           consume_surface_switch_note(agent),
                           consume_skills_index_note(agent), consume_memory_change_note(agent),
-                          memory_turn_reminder(agent)) if part
+                          take_line_notes(agent), memory_turn_reminder(agent)) if part
     )
     if not _turn_notes:
         return plugin_user_context

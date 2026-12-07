@@ -377,6 +377,7 @@ class _EndedTaskCard:
 
 
 _TASK_CARD_IN_REPLY_SECONDS = 60
+_EDITED_MESSAGE_STEER_SECONDS = 3600
 TASK_CARD_STOP_ACTION = "hermes_task_card_stop"
 _SLACK_BUTTON_TEXT_LIMIT = 75
 _SLACK_BLOCKS_PER_MESSAGE = 50
@@ -1209,6 +1210,7 @@ class SlackAdapter(BasePlatformAdapter):
         # can't create duplicates or append after finalization.
         self._native_task_card_streams: dict[tuple[str, str, str], _NativeTaskCardStream] = {}
         self._ended_task_cards: dict[tuple, _EndedTaskCard] = {}
+        self._latest_handed: dict[tuple[str, str, str, str], str] = {}
         # Guard: set the Slack AI thread title once per DM thread, not per reply.
         self._titled_assistant_threads: set = set()
         # Slash-command contexts so send() can route the first reply ephemerally. Keyed
@@ -4860,6 +4862,88 @@ class SlackAdapter(BasePlatformAdapter):
             normalized_event["_slack_changed_event_ts"] = changed_event_ts
         return normalized_event
 
+    def _note_handed_message(
+        self, team_id: str, channel_id: str, thread_ts: Optional[str], user_id: str, ts: str) -> None:
+        """The author's latest message handed to the agent in a line (``extra.edited_message_note``)."""
+        if not (user_id and self._extra_text("edited_message_note")):
+            return
+        key = (str(team_id or ""), str(channel_id), str(thread_ts or ""), str(user_id))
+        self._latest_handed.pop(key, None)
+        self._latest_handed[key] = ts
+        if len(self._latest_handed) > self._PROCESSED_MESSAGE_TS_MAX:
+            self._latest_handed.pop(next(iter(self._latest_handed)))
+
+    def _extra_text(self, key: str) -> str:
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        value = extra.get(key)
+        return value if isinstance(value, str) and value.strip() else ""
+
+    def _edited_message_steer_seconds(self) -> float:
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        raw = extra.get("edited_message_steer_seconds")
+        valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0
+        return float(raw) if valid else float(_EDITED_MESSAGE_STEER_SECONDS)
+
+    async def _edit_reaches_its_line(self, event: dict, payload: Optional[dict]) -> bool:
+        """``extra.edited_message_note``: a new edit of a message already handed to the agent. The author's
+        latest message in the line (within ``extra.edited_message_steer_seconds``) comes in again as their own
+        message carrying the note, so a running turn takes it as a steer and an idle line answers it; an
+        earlier one's note waits for the line's next turn. True when the change was taken here (bots' edits
+        are dropped); False leaves it to upstream's path."""
+        template = self._extra_text("edited_message_note")
+        current = event.get("message")
+        if not template or not isinstance(current, dict) or not self._change_carries_new_edit(event):
+            return False
+        original_ts = str(current.get("ts") or "")
+        if not original_ts or original_ts not in self._processed_message_ts:
+            return False
+        author = str(current.get("user") or "")
+        if not author or author == self._bot_user_id or self._event_declares_bot_sender(current):
+            return True
+        team_id = self._event_team_id(event, payload)
+        channel_id = str(event.get("channel") or current.get("channel") or "")
+        edit_id = str(event.get("event_ts") or event.get("ts") or "")
+        if edit_id and self._dedup.is_duplicate(self._workspace_event_id(team_id, f"{edit_id}:edit")):
+            return True
+        channel_type = event.get("channel_type", "") or ("im" if channel_id.startswith("D") else "")
+        is_dm = channel_type == "im" if self._slack_thread_lines() else channel_type in {"im", "mpim"}
+        thread_ts = self._session_thread_ts(current, original_ts, is_dm, {})
+        previous = event.get("previous_message") if isinstance(event.get("previous_message"), dict) else {}
+        note = (template.replace("{author}", author).replace("{before}", str(previous.get("text") or ""))
+                .replace("{after}", str(current.get("text") or "")))
+        source = self.build_source(
+            chat_id=channel_id, chat_type="dm" if is_dm else "group", user_id=author,
+            user_name=await self._resolve_user_name(author, chat_id=channel_id, team_id=team_id),
+            thread_id=thread_ts, scope_id=team_id or None, message_id=original_ts)
+        latest = self._latest_handed.get((team_id, channel_id, str(thread_ts or ""), author)) == original_ts
+        try:
+            fresh = time.time() - float(original_ts) <= self._edited_message_steer_seconds()
+        except ValueError:
+            fresh = False
+        if latest and fresh:
+            await self.handle_message(MessageEvent(
+                text=note, message_type=MessageType.TEXT, source=source, raw_message=current,
+                message_id=original_ts, reply_to_message_id=thread_ts if thread_ts != original_ts else None,
+                channel_prompt=self._channel_prompt_with_identity(channel_id, team_id), reply_expected=True,
+                metadata={"slack_team_id": team_id, "slack_channel_id": channel_id, "slack_thread_ts": thread_ts}))
+        else:
+            await self._keep_line_note(source, note)
+        return True
+
+    async def _keep_line_note(self, source: Any, note: str) -> None:
+        runner = getattr(self, "gateway_runner", None)
+        session_key_for = getattr(runner, "_session_key_for_source", None)
+        session_db = getattr(runner, "_session_db", None)
+        session_db = getattr(session_db, "_db", None) or session_db
+        if not callable(session_key_for) or not hasattr(session_db, "set_meta"):
+            logger.info("[Slack] An edit of an earlier message has no session store to wait in")
+            return
+        from agent.line_notes import keep_line_note
+        try:
+            await asyncio.to_thread(keep_line_note, session_db, session_key_for(source), note)
+        except Exception:
+            logger.warning("[Slack] An edit of an earlier message was not kept for the next turn", exc_info=True)
+
     @staticmethod
     def _change_carries_new_edit(event: dict) -> bool:
         """``extra.changed_messages_edits_only``: True when the change's ``edited`` stamp has a ts the
@@ -5125,6 +5209,8 @@ class SlackAdapter(BasePlatformAdapter):
                 (_bot_profile.get("name") if isinstance(_bot_profile, dict) else "") or "",
                 event.get("channel", ""), event.get("ts", ""), event.get("thread_ts", ""))
         if event.get("subtype") == "message_changed":
+            if await self._edit_reaches_its_line(event, payload):
+                return None
             event = self._normalize_changed_message(event)
             if event is None:
                 return None
@@ -5292,6 +5378,7 @@ class SlackAdapter(BasePlatformAdapter):
         _claim_ts = str(event.get("ts") or "")
         if _claim_ts:
             self._remember_processed_message_ts(_claim_ts)
+            self._note_handed_message(team_id, channel_id, thread_ts, user_id, _claim_ts)
         self._drop_ended_task_card(
             team_id, channel_id, thread_ts, self._thread_line_owner(channel_id, thread_ts, user_id, team_id, is_dm=is_dm))
         if is_mentioned:
