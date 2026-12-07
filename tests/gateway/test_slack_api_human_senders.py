@@ -92,3 +92,40 @@ def test_bot_markers_win_over_allowlist():
     adapter = _make_adapter({"api_human_users": HUMAN_ID})
     assert adapter._event_declares_bot_sender(_api_post(subtype="bot_message")) is True
     assert adapter._event_declares_bot_sender(_api_post(bot_id="B_stamp")) is True
+
+
+def _app_stamped_post(**overrides):
+    """A user-token chat.postMessage from an app that has a bot user, as the
+    event reaches us: the person's ``user``, the app's ``bot_id`` and
+    ``bot_profile`` stamp, ``app_id``, no ``client_msg_id``."""
+    return _api_post(bot_id="B_connector", bot_profile={"id": "B_connector", "app_id": "A_frontend"},
+                     **overrides)
+
+
+def test_app_stamped_post_of_listed_user_is_bot_while_switch_off():
+    adapter = _make_adapter({"api_human_users": [HUMAN_ID]})
+    assert adapter._event_declares_bot_sender(_app_stamped_post()) is True
+
+
+def test_app_stamped_post_of_listed_user_is_human_with_switch_on():
+    adapter = _make_adapter({"api_human_users": [HUMAN_ID], "api_human_users_app_stamped": True})
+    assert adapter._event_declares_bot_sender(_app_stamped_post()) is False
+    assert adapter._event_declares_bot_sender(_api_post(bot_id="B_connector")) is False
+
+
+def test_app_stamp_switch_admits_only_listed_people():
+    """The switch never admits a bot post: the app's own bot posts carry its
+    bot user's id, user-less bot posts carry none, and bot_message stays a bot."""
+    adapter = _make_adapter({"api_human_users": [HUMAN_ID], "api_human_users_app_stamped": True})
+    assert adapter._event_declares_bot_sender(_app_stamped_post(user="U_stranger")) is True
+    assert adapter._event_declares_bot_sender(_app_stamped_post(user="U_connector_bot")) is True
+    stamped_without_user = _app_stamped_post()
+    del stamped_without_user["user"]
+    assert adapter._event_declares_bot_sender(stamped_without_user) is True
+    assert adapter._event_declares_bot_sender(_app_stamped_post(subtype="bot_message")) is True
+
+
+def test_app_stamp_switch_without_listed_people_changes_nothing():
+    adapter = _make_adapter({"api_human_users_app_stamped": True})
+    assert adapter._event_declares_bot_sender(_app_stamped_post()) is True
+    assert adapter._event_declares_bot_sender(_api_post()) is True

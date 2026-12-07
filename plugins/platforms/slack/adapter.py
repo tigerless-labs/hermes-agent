@@ -3457,8 +3457,20 @@ class SlackAdapter(BasePlatformAdapter):
                 str(p).strip() for p in parts if str(p).strip())
         return cached
 
+    def _api_human_app_stamped_post(self, event: dict) -> bool:
+        """``extra.api_human_users_app_stamped``: a listed user's post that the sending app stamped with its
+        ``bot_id`` / ``bot_profile`` is that person's. Slack stamps user-token posts from an app that has a bot
+        user that way; the app's own bot posts carry its bot user's id, which is never listed."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return (self._truthy_config(extra.get("api_human_users_app_stamped", False))
+                and event.get("subtype") != "bot_message"
+                and bool(event.get("bot_id") or event.get("bot_profile"))
+                and event.get("user") in self._slack_api_human_users())
+
     def _event_declares_bot_sender(self, event: dict) -> bool:
         """Return True when the Slack event itself identifies a bot sender."""
+        if self._api_human_app_stamped_post(event):
+            return False
         if event.get("bot_id") or event.get("bot_profile") or event.get("subtype") == "bot_message":
             return True
         profile = event.get("user_profile")
