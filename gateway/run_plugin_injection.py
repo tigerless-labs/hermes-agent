@@ -233,6 +233,8 @@ class GatewayPluginInjectionMixin:
         if not self._plugin_injection_authorized(source, plugin_id=plugin_id, target=target):
             return False
         session_key = self._session_key_for_source(source)
+        if background:
+            await self._hand_chat_notes_to_line(source, session_key)
         async with self._plugin_injection_scope(source):
             await adapter.handle_message(MessageEvent(
                 text=content, message_type=MessageType.TEXT, source=source, internal=True,
@@ -246,6 +248,19 @@ class GatewayPluginInjectionMixin:
             ))
         logger.info("Plugin message injection dispatched: plugin=%s %s session=%s", plugin_id, target, session_key)
         return True
+
+    async def _hand_chat_notes_to_line(self, source: SessionSource, session_key: str) -> None:
+        """A background turn opens a line of its own: the notes kept for its person in its chat
+        (``agent.line_notes``) move to that line, so the turn takes them as any line takes its notes."""
+        from agent.line_notes import chat_note_key, move_chat_notes
+        from gateway.run import _gateway_session_db_inner
+        session_db, chat_key = _gateway_session_db_inner(self), chat_note_key(source)
+        if not chat_key or not hasattr(session_db, "set_meta"):
+            return
+        try:
+            await asyncio.to_thread(move_chat_notes, session_db, chat_key, session_key)
+        except Exception:
+            logger.warning("Plugin message injection: the chat's notes did not reach %s", session_key, exc_info=True)
 
     def _interrupt_plugin_session(
         self, *, origin: Mapping[str, Any], plugin_home: Optional[Path], plugin_id: str,
