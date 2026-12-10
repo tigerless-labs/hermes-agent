@@ -13,8 +13,8 @@ sys.modules.setdefault("fire", types.SimpleNamespace(Fire=lambda *a, **k: None))
 sys.modules.setdefault("firecrawl", types.SimpleNamespace(Firecrawl=object))
 sys.modules.setdefault("fal_client", types.SimpleNamespace())
 
-from agent import engine_advisor as advisor  # noqa: E402
-from run_agent import AIAgent  # noqa: E402
+from agent import engine_advisor as advisor
+from run_agent import AIAgent
 
 OPENAI = "https://api.openai.com/v1"
 EXECUTOR = "gpt-6.1-terra"
