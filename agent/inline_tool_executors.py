@@ -301,6 +301,8 @@ _RAW_INLINE_TOOL_EXECUTORS: dict[str, InlineToolExecutor] = {
     "manage_catalog": _manage_catalog,
     "setup_mcp": _setup_mcp_shim,
     "delegate_task": lambda agent, args, ctx: agent._dispatch_delegate_task(args),
+    # Lara fork: the advisor the engine runs reads the turn's messages (agent/engine_advisor.py).
+    "advisor": lambda agent, args, ctx: import_module("agent.engine_advisor").consult(agent, ctx.messages),
 }
 
 
