@@ -127,3 +127,14 @@ def test_a_child_runs_on_a_model_chosen_from_a_list_with_uses(monkeypatch):
 def test_redteam_an_entry_without_a_model_name_is_never_a_choice(entry):
     assert models.model_choices({"models": [entry, SOL]}) == [SOL]
     assert models.unlisted_model([{"goal": GOAL, "model": "no name"}], {"models": [entry, SOL]}) is not None
+
+
+def test_the_delegate_tool_the_model_receives_lists_each_listed_model_with_when_to_use_it(monkeypatch):
+    from tools.registry import registry
+    monkeypatch.setattr(delegate_tool, "_load_config", lambda: WITH_USES)
+    [schema] = registry.get_definitions({"delegate_task"}, quiet=True)
+    field = schema["function"]["parameters"]["properties"]["tasks"]["items"]["properties"][models.MODEL_FIELD]
+    assert field["enum"] == [entry["model"] for entry in WITH_USES["models"]]
+    for entry in WITH_USES["models"]:
+        assert f"{entry['model']}: {entry['use_when']}" in field["description"]
+    assert f"the child runs on {WITH_USES['model']}" in field["description"]
