@@ -25,7 +25,8 @@ def apply_prompt_cache_ttl(kwargs: dict, *, provider: Optional[str], base_url: A
     from agent.transports.codex import _is_openai_api_origin
     if not _is_openai_api_origin(base_url):
         return
-    ttl = configured_ttl(provider, config)
+    from agent.configured_prices import configured_vendor
+    ttl = configured_ttl(configured_vendor(provider, base_url, config), config)
     if not ttl:
         return
     extra_body = kwargs.get("extra_body")

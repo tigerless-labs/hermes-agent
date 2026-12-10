@@ -7,6 +7,9 @@ request past it. ``pricing.table`` is the path to that file or the table itself.
 nothing else is consulted; a table that cannot be read leaves every model unknown. Unset, pricing is upstream's.
 Cache writes are priced at the configured lifetime (``providers.<vendor>.prompt_cache_ttl``), else the shortest one
 the row lists, which is the vendor's default.
+
+A vendor configured as a ``providers.<name>`` block resolves at runtime to the provider ``custom``; such a route is
+the vendor of the one block whose address has the route's host.
 """
 
 from __future__ import annotations
@@ -93,10 +96,35 @@ def _rates(rates: dict, lifetime: str) -> dict[str, Optional[Decimal]]:
     return {field: _per_million(picked.get(key)) for key, field in RATE_FIELDS.items()}
 
 
-def table_entry(provider: str, model: str) -> Any:
+def _block_host(block: Any) -> str:
+    from utils import base_url_hostname
+    if not isinstance(block, dict):
+        return ""
+    address = block.get("api") or block.get("url") or block.get("base_url") or ""
+    return base_url_hostname(str(address)).lower()
+
+
+def configured_vendor(provider: Optional[str], base_url: Any, config: Optional[dict] = None) -> str:
+    """The vendor a route bills and caches under: its provider, or for the ``custom`` provider Hermes resolves a
+    ``providers.<name>`` block to, the one such block whose address has the route's host."""
+    from utils import base_url_hostname
+    name = str(provider or "").strip().lower()
+    if name != "custom":
+        return name
+    host = base_url_hostname(str(base_url or "")).lower()
+    if config is None:
+        from hermes_cli.config import load_config_readonly
+        config = load_config_readonly()
+    blocks = (config or {}).get("providers")
+    named = [key for key, block in blocks.items() if host and _block_host(block) == host] if isinstance(blocks, dict) else []
+    return str(named[0]).strip().lower() if len(named) == 1 else name
+
+
+def table_entry(provider: str, model: str, base_url: Any = None) -> Any:
     """The configured row for ``(provider, model)`` as a pricing entry; None when the table does not list it."""
     from agent.usage_pricing import PricingEntry
     from agent.vendor_prompt_cache import configured_ttl
+    provider = configured_vendor(provider, base_url)
     vendor = (configured_table() or {}).get(provider)
     row = vendor.get(model) if isinstance(vendor, dict) else None
     if not isinstance(row, dict):

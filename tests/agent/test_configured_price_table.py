@@ -110,3 +110,39 @@ def test_a_changed_table_file_is_read_again(table_file):
     os.utime(table_file, (table_file.stat().st_atime, table_file.stat().st_mtime + 5))
     entry = get_pricing_entry("gpt-6.1-terra", provider="openai")
     assert entry.input_cost_per_million == Decimal(3)
+
+
+FORWARDER = "http://api.openai.com:8083/v1"
+NAMED_OPENAI = (f"model:\n  default: gpt-6.1-terra\n  provider: openai\nproviders:\n  openai:\n    base_url: {FORWARDER}\n"
+                "    key_env: OPENAI_API_KEY\n    transport: codex_responses\n    prompt_cache_ttl: 12h\n")
+
+
+@pytest.fixture
+def named_openai(tmp_path, monkeypatch):
+    path = tmp_path / "prices.json"
+    path.write_text(json.dumps(TABLE), encoding="utf-8")
+    _configure(tmp_path, monkeypatch, f"pricing:\n  table: {path}\n{NAMED_OPENAI}")
+    monkeypatch.setenv("OPENAI_API_KEY", "key-of-the-test")
+
+
+def test_a_route_hermes_resolves_from_a_named_provider_is_priced_under_that_vendor(named_openai):
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+
+    runtime = resolve_runtime_provider()
+    cost = estimate_usage_cost("gpt-6.1-terra", USAGE, provider=runtime["provider"], base_url=runtime["base_url"])
+    expected = (_usd(TERRA["input"], 10_000) + _usd(TERRA["output"], 2_000) + _usd(TERRA["cache_read"], 50_000)
+                + _usd(TERRA["cache_write_12h"], 4_000))
+    assert cost.amount_usd == expected
+
+
+@pytest.mark.parametrize("base_url", ["https://api.elsewhere.example/v1", "", None])
+def test_redteam_a_custom_route_no_named_provider_points_at_stays_unknown(named_openai, base_url):
+    cost = estimate_usage_cost("gpt-6.1-terra", USAGE, provider="custom", base_url=base_url)
+    assert cost.amount_usd is None and cost.status == "unknown"
+
+
+def test_redteam_two_named_providers_on_one_host_leave_the_vendor_unknown(tmp_path, monkeypatch):
+    path = tmp_path / "prices.json"
+    path.write_text(json.dumps(TABLE), encoding="utf-8")
+    _configure(tmp_path, monkeypatch, f"pricing:\n  table: {path}\n{NAMED_OPENAI}  twin:\n    base_url: {FORWARDER}\n")
+    assert estimate_usage_cost("gpt-6.1-terra", USAGE, provider="custom", base_url=FORWARDER).amount_usd is None

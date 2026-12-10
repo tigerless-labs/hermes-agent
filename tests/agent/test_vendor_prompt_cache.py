@@ -49,3 +49,10 @@ def test_without_a_ttl_for_this_provider_on_openai_the_request_is_exactly_what_u
     before = copy.deepcopy(kwargs)
     cache.apply_prompt_cache_ttl(kwargs, provider=provider, base_url=base_url, config=cfg)
     assert kwargs == before
+
+
+def test_a_named_openai_provider_hermes_resolves_to_custom_still_carries_its_lifetime():
+    config = {"providers": {"openai": {"base_url": "http://api.openai.com:8083/v1", "prompt_cache_ttl": "30m"}}}
+    kwargs = {"model": "gpt-6.1-terra"}
+    cache.apply_prompt_cache_ttl(kwargs, provider="custom", base_url="http://api.openai.com:8083/v1", config=config)
+    assert kwargs["extra_body"]["prompt_cache_options"] == {"ttl": "30m"}

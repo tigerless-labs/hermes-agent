@@ -596,7 +596,7 @@ def get_pricing_entry(
     route = resolve_billing_route(model_name, provider=provider, base_url=base_url)
     from agent.configured_prices import configured_table, table_entry  # Lara fork: pricing.table, when set, alone
     if configured_table() is not None:
-        return table_entry(route.provider, route.model)
+        return table_entry(route.provider, route.model, route.base_url)
     if route.billing_mode == "subscription_included":
         return _INCLUDED_ENTRY
     if route.provider == "openrouter":
