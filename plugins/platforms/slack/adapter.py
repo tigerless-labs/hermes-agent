@@ -56,6 +56,7 @@ from gateway.platforms.base import (
     MESSAGE_TAG,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from gateway.final_reply_blocks import FINAL_REPLY_BLOCKS
 
 try:  # sibling module; support both package and flat plugin-dir import
     from .block_kit import render_blocks, sanitize_blocks
@@ -2336,6 +2337,35 @@ class SlackAdapter(BasePlatformAdapter):
             return None
         return card
 
+    def _final_reply_blocks_on(self) -> bool:
+        """``extra.final_reply_blocks``: an agent turn's final reply carries the blocks a plugin's
+        ``FinalReplyBlocks`` gives for it, after its own."""
+        return self._extra_flag("final_reply_blocks")
+
+    @staticmethod
+    def _with_final_reply_blocks(
+        blocks: Optional[list], formatted: str, metadata: Optional[dict[str, Any]],
+    ) -> Optional[list]:
+        """``blocks`` followed by the final reply's plugin blocks (``FINAL_REPLY_BLOCKS``); a reply rendered
+        as plain text first becomes one section of that same text. Unchanged when there are none or the
+        message would pass Slack's block limit: the reply then goes out as it would without them."""
+        trailing = (metadata or {}).get(FINAL_REPLY_BLOCKS)
+        if not trailing:
+            return blocks
+        shown = blocks
+        if not shown and formatted and formatted.strip() and len(formatted) <= _SLACK_SECTION_TEXT_LIMIT:
+            shown = [{"type": "section", "text": {"type": "mrkdwn", "text": formatted}}]
+        if not shown or len(shown) + len(trailing) > _SLACK_BLOCKS_PER_MESSAGE:
+            return blocks
+        return [*shown, *trailing]
+
+    def _riding_text(self, blocks: Optional[list], text: str, max_bytes: int,
+                     metadata: Optional[dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """How the text rides with its files, with the final reply's plugin blocks when they fit."""
+        final = self._with_final_reply_blocks(blocks, text, metadata)
+        riding = _one_message_text(final, text, max_bytes) if final is not blocks else None
+        return riding or _one_message_text(blocks, text, max_bytes)
+
     def _blocks_carrying_card(self, card: _EndedTaskCard, blocks: Optional[list]) -> Optional[list]:
         if not blocks or len(blocks) + 1 > _SLACK_BLOCKS_PER_MESSAGE:
             return None
@@ -2349,7 +2379,7 @@ class SlackAdapter(BasePlatformAdapter):
 
     async def _post_carrying_card(
         self, card: _EndedTaskCard, chat_id: str, team_id: str, content: str, formatted: str,
-        thread_ts: Optional[str], line_owner: str,
+        thread_ts: Optional[str], line_owner: str, *, metadata: Optional[dict[str, Any]] = None,
     ) -> Any:
         """The reply as ONE message with ``card``'s plan on top, then the card deleted; None when the reply
         does not fit one message or Slack refuses it, so the caller posts it as usual and the card stays."""
@@ -2361,6 +2391,7 @@ class SlackAdapter(BasePlatformAdapter):
         blocks = self._blocks_carrying_card(card, rendered)
         if blocks is None:
             return None
+        blocks = self._with_final_reply_blocks(blocks, formatted, metadata)
         kwargs: dict[str, Any] = {
             "channel": chat_id, "text": formatted, "blocks": blocks, "mrkdwn": True,
             **_slack_unfurl_kwargs(self.config.extra)}
@@ -2648,10 +2679,11 @@ class SlackAdapter(BasePlatformAdapter):
             last_result = None
             if ended_card is not None:
                 last_result = await self._post_carrying_card(
-                    ended_card, chat_id, team_id, content, formatted, thread_ts, line_owner)
+                    ended_card, chat_id, team_id, content, formatted, thread_ts, line_owner, metadata=metadata)
             if last_result is None:
                 last_result = await self._post_chunks(chat_id, team_id, content, formatted, thread_ts,
-                                                      tag=(metadata or {}).get(MESSAGE_TAG), line_owner=line_owner)
+                                                      tag=(metadata or {}).get(MESSAGE_TAG), line_owner=line_owner,
+                                                      metadata=metadata)
             # Clear Slack Assistant status as soon as the final message is posted.
             if thread_ts:
                 await self.stop_typing(chat_id, metadata=metadata)
@@ -2720,10 +2752,10 @@ class SlackAdapter(BasePlatformAdapter):
         line_owner = self._send_line_owner(chat_id, thread_ts, metadata)
         max_bytes = _one_message_max_bytes(self.config.extra)
         carrying = self._blocks_carrying_card(ended_card, blocks) if ended_card is not None else None
-        rides = _one_message_text(carrying, text, max_bytes) if carrying else None
+        rides = self._riding_text(carrying, text, max_bytes, metadata) if carrying else None
         if rides is None:
             ended_card = None
-            rides = _one_message_text(blocks, text, max_bytes)
+            rides = self._riding_text(blocks, text, max_bytes, metadata if text else None)
         sent = None
         if rides is not None:
             sent = await _upload_as_one_message(self._client_for(chat_id, metadata), chat_id, files, thread_ts, **rides)
@@ -2737,7 +2769,7 @@ class SlackAdapter(BasePlatformAdapter):
             message_id = None
             if text:
                 last_result = await self._post_chunks(chat_id, team_id, content, formatted, thread_ts, tag=tag,
-                                                      line_owner=line_owner)
+                                                      line_owner=line_owner, metadata=metadata)
                 message_id = last_result.get("ts") if last_result else None
             files_sent = await self._send_files_only(chat_id, files, thread_ts or message_id, metadata)
             message_id = message_id or (files_sent or {}).get("message_id")
@@ -2795,7 +2827,7 @@ class SlackAdapter(BasePlatformAdapter):
 
     async def _post_chunks(
         self, chat_id: str, team_id: str, content: str, formatted: str, thread_ts: Optional[str], *,
-        tag: Optional[str] = None, line_owner: str = "",
+        tag: Optional[str] = None, line_owner: str = "", metadata: Optional[dict[str, Any]] = None,
     ) -> Any:
         """``chat.postMessage`` each ``MAX_MESSAGE_LENGTH`` chunk; returns the last response.
         Block Kit only for single-chunk messages (a >39k response is pathological for the 50-block /
@@ -2804,6 +2836,8 @@ class SlackAdapter(BasePlatformAdapter):
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         broadcast = self.config.extra.get("reply_broadcast", False)
         blocks = _tagged(self._maybe_blocks(content), tag) if len(chunks) == 1 else None
+        if len(chunks) == 1:
+            blocks = self._with_final_reply_blocks(blocks, chunks[0], metadata)
         line_metadata = self._line_metadata(line_owner)
         last_result = None
         for i, chunk in enumerate(chunks):
@@ -2933,6 +2967,8 @@ class SlackAdapter(BasePlatformAdapter):
                 update_kwargs["metadata"] = line_metadata
             if finalize or tag:
                 blocks = _tagged(self._maybe_blocks(content), tag)
+                if finalize:
+                    blocks = self._with_final_reply_blocks(blocks, formatted, metadata)
                 if blocks:
                     update_kwargs["blocks"] = blocks
             await self._call_with_block_fallback(
@@ -3225,7 +3261,7 @@ class SlackAdapter(BasePlatformAdapter):
         sealed = await self._seal_stream(key, stream, delta=delta)
         if not sealed and not (delta and delta.strip()):
             sealed = await self._seal_stream(key, stream)
-        if sealed and not replace and not self._maybe_blocks(text):
+        if sealed and not replace and not self._maybe_blocks(text) and not (metadata or {}).get(FINAL_REPLY_BLOCKS):
             committed = True
         else:
             # A reopened stream's message starts at ``base``; the sealed one before it already

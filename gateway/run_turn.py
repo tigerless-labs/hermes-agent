@@ -29,6 +29,7 @@ from gateway.response_filters import (
     display_kind_for_event, is_machinery_display_kind, reply_expected_metadata, silence_allowed,
 )
 from gateway.background_turn import background_metadata, background_turn, enter_turn, handling_background_turn
+from gateway.final_reply_blocks import agent_reply
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
 from gateway.interim_scope import interim_allowed
 from gateway.session import (
@@ -1964,7 +1965,7 @@ class GatewayTurnMixin:
                 event._streamed_final_response = str(response or "")
             return None
 
-        return response
+        return agent_reply(response, session_entry.session_id)
 
     # Chat-side next steps keyed by HTTP status; Hermes commands only (/login is the gateway's own
     # sign-in, `{relogin}` the profile-aware host equivalent, filled from the turn's agent provider).
@@ -3827,6 +3828,7 @@ class GatewayTurnMixin:
                     # The text send records a delivery-ledger obligation under this key, keyed on
                     # the raw inbound id (the anchor above is only the reply target).
                     session_key=session_key, inbound_message_id=turn_ctx.inbound_message_id,
+                    reply_session_id=_delivery_result.get("session_id") or turn_ctx.session_id,
                 )
             except Exception as e:
                 logger.warning("Failed to send first response before queued message: %s", e)
