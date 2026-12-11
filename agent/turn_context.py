@@ -1173,6 +1173,11 @@ def build_turn_context(
     except Exception:
         logger.debug("message_agent injection skipped", exc_info=True)
 
+    # Lara fork: the advisor the engine runs, attached per turn where it applies (agent/engine_advisor.py).
+    from agent.engine_advisor import sync_advisor_tool
+
+    sync_advisor_tool(agent)
+
     _ensure_session_row(agent, pending_cli_message)
 
     # A turn interrupted before admission could not write its accepted input because

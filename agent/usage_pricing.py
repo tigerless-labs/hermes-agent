@@ -594,6 +594,9 @@ def get_pricing_entry(
     api_key: Optional[str] = None,
 ) -> Optional[PricingEntry]:
     route = resolve_billing_route(model_name, provider=provider, base_url=base_url)
+    from agent.configured_prices import configured_table, table_entry  # Lara fork: pricing.table, when set, alone
+    if configured_table() is not None:
+        return table_entry(route.provider, route.model, route.base_url)
     if route.billing_mode == "subscription_included":
         return _INCLUDED_ENTRY
     if route.provider == "openrouter":
@@ -705,28 +708,30 @@ def estimate_usage_cost(
     base_url: Optional[str] = None, api_key: Optional[str] = None,
 ) -> CostResult:
     from providers import get_provider_profile
+    from agent.configured_prices import configured_table  # Lara fork: pricing.table, when set, alone
+    table_only = configured_table() is not None
     profile = get_provider_profile(provider or '')
-    reported = profile.get_usage_cost(model_name, usage) if profile else None
+    reported = profile.get_usage_cost(model_name, usage) if profile and not table_only else None
     if reported is not None:
         return reported
     route = resolve_billing_route(model_name, provider=provider, base_url=base_url)
-    if route.billing_mode == "subscription_included":
+    if route.billing_mode == "subscription_included" and not table_only:
         return CostResult(
             amount_usd=_ZERO, status="included", source="none", label="included",
             pricing_version="included-route", notes=(_INCLUDED_NOTE,),
         )
 
     entry = get_pricing_entry(model_name, provider=provider, base_url=base_url, api_key=api_key)
-    if route.provider == "anthropic" and _served_fast(usage):
+    if route.provider == "anthropic" and _served_fast(usage) and not table_only:
         entry = _anthropic_fast_mode_entry(route.model)
         if not entry:
             return _unknown_cost("official_docs_snapshot", "fast-mode pricing unavailable for model")
-    if route.provider == "openai" and _served_openai_tier(usage) == "ultrafast":
+    if route.provider == "openai" and _served_openai_tier(usage) == "ultrafast" and not table_only:
         entry = _OPENAI_ULTRAFAST_PRICING.get(route.model)
         if not entry:
             return _unknown_cost("official_docs_snapshot", "ultrafast pricing unavailable for model")
     if not entry:
-        return _unknown_cost("none")
+        return _unknown_cost("custom_contract", "model not in the configured price table") if table_only else _unknown_cost("none")
 
     # Whole-request context tier (e.g. Gemini Pro >200k prompts): above the
     # threshold the *_above rates apply to the entire request; None falls back.
