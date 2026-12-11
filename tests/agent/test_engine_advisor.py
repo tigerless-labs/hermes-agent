@@ -196,6 +196,43 @@ def test_the_advisor_sees_the_system_prompt_the_tools_the_history_and_this_turn_
     assert '"name": "advisor"' not in transcript and 'name=\\"advisor\\"' not in transcript
 
 
+def _searchable(agent):
+    search = _tool("hub_search", "Load hub tools by name.")
+    search["function"]["tool_search"] = True
+    deferred = [_tool(f"crm__tool_{n}", "BODY-OF-UNLOADED-TOOL " * 50, {"field": {"type": "string"}})
+                for n in range(40)]
+    for tool in deferred:
+        tool["function"]["defer_loading"] = True
+    deferred[7]["function"]["description"] = "the one this turn loaded"
+    agent.tools = [*agent.tools, search, *deferred]
+    loaded = {"tools": [{"name": "crm__tool_7", "description": "the one this turn loaded",
+                         "parameters": {"type": "object", "properties": {"field": {"type": "string"}}}}]}
+    return [HISTORY[0],
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_s", "type": "function", "function": {"name": "hub_search", "arguments": '{"names": ["crm__tool_7"]}'}}]},
+            {"role": "tool", "tool_call_id": "call_s", "content": json.dumps(loaded)},
+            *HISTORY[1:]]
+
+
+def test_the_advisor_sees_the_tools_the_executor_has_loaded_and_only_the_names_of_those_it_could_load(agent):
+    history = _searchable(agent)
+    advisor.consult(agent, history, CONFIG)
+    transcript = _text(agent._route.sent[0]["input"][0]["content"])
+    tools = transcript.split("<executor_tools>", 1)[1].split("</executor_tools>", 1)[0]
+    assert "BODY-OF-UNLOADED-TOOL" not in tools
+    assert all(f"crm__tool_{n}" in tools for n in range(40))
+    assert '"name": "crm__tool_7"' in tools and "the one this turn loaded" in tools
+    assert "lookup tool" in tools and "Load hub tools by name." in tools
+
+
+def test_redteam_hundreds_of_deferred_tools_leave_the_advisor_s_transcript_near_the_executor_s_own_size(agent):
+    history = _searchable(agent)
+    advisor.consult(agent, history, CONFIG)
+    transcript = _text(agent._route.sent[0]["input"][0]["content"])
+    every_body = sum(len(json.dumps(t["function"], ensure_ascii=False)) for t in agent.tools)
+    assert len(transcript) < every_body / 4
+
+
 def test_configured_instructions_replace_the_default(agent):
     config = {"advisor": {**CONFIG["advisor"], "instructions": "Advise the executor in one paragraph."}}
     advisor.consult(agent, HISTORY, config)

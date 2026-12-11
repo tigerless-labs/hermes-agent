@@ -187,9 +187,11 @@ def _tool_names_by_call(messages: list) -> dict:
 
 def render_transcript(system_prompt: str, tools: list, messages: list) -> str:
     """The executor's view as one document, oldest first and append-only (so a second call reuses the first's
-    cached prefix). The executor's tools appear as definitions to read; the advisor's own calls are left out."""
+    cached prefix). The executor's tools appear as definitions to read, as a route without tool search carries them:
+    deferred tools by name until a search in history loaded them; the advisor's own calls are left out."""
+    from agent.responses_tool_search import plain_tools
     tool_lines = [json.dumps(t.get("function") or t, ensure_ascii=False, sort_keys=True)
-                  for t in tools or [] if isinstance(t, dict) and not _is_advisor_schema(t)]
+                  for t in plain_tools(tools, messages) or [] if isinstance(t, dict) and not _is_advisor_schema(t)]
     names = _tool_names_by_call(messages)
     turns = []
     for message in messages:
