@@ -391,6 +391,12 @@ DEFAULT_CONFIG = {
         # true: a session sandbox whose task registered a kept_disk override mounts <hermes home>/kept-disks/<name>
         # home and workspace at /root and /workspace instead of tmpfs; the disk outlives the sandbox.
         "docker_kept_disk": False,
+        # true: the host may point several sessions at one session sandbox (register_container_alias) and register
+        # chat_view for its key; that sandbox mounts a chat view synced to the current chat before each command.
+        "docker_shared_sandbox": False,
+        # true: a shared sandbox with a kept disk keeps /tmp and /var/tmp on the disk (emptied at start); no
+        # sandbox mounts the /home tmpfs.
+        "docker_kept_scratch": False,
         # true: the terminal tool words waiting as background work that wakes the model when it exits
         # (messaging gateways), and a foreground command whose sleeps reach the limit below starts there.
         "wait_in_background": False,

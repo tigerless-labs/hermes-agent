@@ -431,6 +431,8 @@ terminal:
   home_mode: "auto"
   docker_mount_cwd_to_workspace: false  # SECURITY: off by default. Opt in to mount the launch cwd into Docker /workspace.
   docker_cache_scope: shared  # "chat": each chat writes/mounts only its own cache/<kind>/chats/<chat>; chat-less sessions mount none
+  docker_shared_sandbox: false  # true: sessions the host points at one sandbox share it; it sees their chats through a chat view
+  docker_kept_scratch: false  # true: a shared sandbox's /tmp and /var/tmp live on its kept disk; no /home tmpfs
   docker_kept_disk: false  # true: a task's kept_disk override mounts <home>/kept-disks/<name> at /root and /workspace; it outlives the sandbox
   cache_max_age_hours: 24     # hours before uploads, screenshots, spillover and session temp files are swept (whole number >= 1)
   lifetime_seconds: 300
