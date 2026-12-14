@@ -2411,7 +2411,10 @@ class SlackAdapter(BasePlatformAdapter):
             await self._set_agent_session_status(team_id, channel, thread_ts, "active")
             return
         from gateway.run import _INTERRUPT_REASON_STOP
-        logger.info("[Slack] Agent Stop in %s/%s by %s: %d turn(s)", channel, thread_ts, user_id, len(keys))
+        clicked_at = event.get("event_ts")
+        clicked_at = clicked_at if isinstance(clicked_at, str) and _SLACK_TS.fullmatch(clicked_at) else "-"
+        logger.info("[Slack] Agent Stop in %s/%s by %s (clicked at %s): %d turn(s)", channel, thread_ts, user_id,
+                    clicked_at, len(keys))
         for key in keys:
             await interrupt(key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
                             invalidation_reason="agent_session_stopped")

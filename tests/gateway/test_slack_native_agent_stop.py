@@ -430,3 +430,15 @@ async def test_a_damaged_record_is_read_as_empty(_hermes_home, content):
     adapter = _adapter(slack)
     await adapter._clear_agent_sessions_left_processing()
     assert slack.of("agents.sessions.setStatus") == []
+
+
+@pytest.mark.asyncio
+async def test_the_stop_log_names_when_slack_saw_the_click_and_only_a_well_formed_time(caplog):
+    adapter = _adapter(Slack())
+    _run(adapter, STARTER)
+    with caplog.at_level("INFO"):
+        await _click(adapter, OTHER)
+        await _click(adapter, OTHER, event_ts="1796761371.750829\nforged line")
+    stops = [record.getMessage() for record in caplog.records if "Agent Stop" in record.getMessage()]
+    assert "clicked at 1796761371.750829" in stops[0]
+    assert "forged" not in stops[1] and "clicked at -" in stops[1]
