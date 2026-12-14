@@ -778,6 +778,25 @@ class PluginContext:
         logger.info("Plugin '%s' registered a thread line record", self.manifest.name)
         return handle
 
+    def register_final_reply_blocks(self, provider) -> Optional[PluginRegistration]:
+        """Register the (single) :class:`gateway.final_reply_blocks.FinalReplyBlocks` that gives the blocks a
+        turn's final reply carries; a second registration is rejected with a warning."""
+        if self._manager._final_reply_blocks is not None:
+            logger.warning("Plugin '%s' tried to register final-reply blocks, but a provider is already "
+                           "registered. Only one is allowed.", self.manifest.name)
+            return None
+        from gateway.final_reply_blocks import FinalReplyBlocks
+        if self._wrong_type(provider, FinalReplyBlocks, "final-reply blocks provider"):
+            return None
+        self._manager._final_reply_blocks = provider
+        handle = self._track_replacement(
+            "final_reply_blocks", type(provider).__qualname__,
+            slot=("manager_value", id(self._manager), "_final_reply_blocks"), current=provider, previous=None,
+            restore=lambda replacement: self._manager._restore_value("_final_reply_blocks", provider, replacement),
+        )
+        logger.info("Plugin '%s' registered final-reply blocks", self.manifest.name)
+        return handle
+
     def register_context_reference(self, provider) -> None:
         """Register a :class:`agent.context_references.ContextReferenceProvider`; ``provider.prefix``
         defines ``@<prefix>:``. Built-in prefixes (diff, staged, file, folder, git, url) are
@@ -1248,6 +1267,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._context_engine = None  # Set by a plugin via register_context_engine()
         self._session_visibility = None  # Set by a plugin via register_session_visibility()
         self._thread_line_record = None  # Set by a plugin via register_thread_line_record()
+        self._final_reply_blocks = None  # Set by a plugin via register_final_reply_blocks()
         # Manager-local registries keyed by name (see the matching ``PluginContext.register_*``):
         # plugins, hooks, middleware, CLI + slash commands, prompt sections, skills (qualified name ->
         # metadata), portable MCP servers, auxiliary tasks, approval transports, Slack action handlers
@@ -2264,6 +2284,11 @@ def get_plugin_session_visibility():
 def get_plugin_thread_line_record():
     """Return the plugin-registered thread line record, or None (read without discovery)."""
     return get_plugin_manager()._thread_line_record
+
+
+def get_plugin_final_reply_blocks():
+    """Return the plugin-registered final-reply blocks provider, or None (read without discovery)."""
+    return get_plugin_manager()._final_reply_blocks
 
 
 def get_plugin_command_handler(name: str) -> Optional[Callable]:
