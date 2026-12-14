@@ -126,6 +126,25 @@ def test_without_an_advisor_model_the_tools_are_exactly_upstream_s(agent):
     assert agent.tools == before and "advisor" not in agent.valid_tool_names
 
 
+def test_the_switch_off_keeps_the_tools_exactly_upstream_s_with_the_advisor_model_still_written(agent):
+    before = copy.deepcopy(agent.tools)
+    off = {**CONFIG, "advisor": {**CONFIG["advisor"], "enabled": False}}
+    assert not advisor.sync_advisor_tool(agent, off)
+    assert agent.tools == before and "advisor" not in agent.valid_tool_names
+
+
+def test_the_switch_on_without_a_model_attaches_nothing(agent):
+    before = copy.deepcopy(agent.tools)
+    assert not advisor.sync_advisor_tool(agent, {"advisor": {"enabled": True, "max_uses": 2}})
+    assert agent.tools == before and "advisor" not in agent.valid_tool_names
+
+
+def test_switching_off_between_turns_drops_the_tool(agent):
+    assert advisor.sync_advisor_tool(agent, {**CONFIG, "advisor": {**CONFIG["advisor"], "enabled": True}})
+    assert not advisor.sync_advisor_tool(agent, {**CONFIG, "advisor": {**CONFIG["advisor"], "enabled": False}})
+    assert "advisor" not in agent.valid_tool_names
+
+
 def test_a_configured_description_replaces_the_default(agent):
     advisor.sync_advisor_tool(agent, {"advisor": {**CONFIG["advisor"], "description": "Ask the senior colleague."}})
     assert agent.tools[-1]["function"]["description"] == "Ask the senior colleague."

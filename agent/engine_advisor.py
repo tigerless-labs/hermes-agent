@@ -1,7 +1,8 @@
 """An advisor the engine runs itself (Lara fork addition), for main models with no native advisor.
 
 Anthropic's advisor exists only as a server tool on its own endpoint (``agent/anthropic_advisor.py``). Everywhere else
-the same ``advisor`` tool, taking no parameters, is attached when ``advisor.model`` is configured: called, it hands the
+the same ``advisor`` tool, taking no parameters, is attached when an advisor is on (``advisor.enabled`` and a hand-written
+``advisor.model``; see ``configured_advisor_model``): called, it hands the
 conversation as it stands (system prompt, the executor's tools, history, this turn's work so far) to the advisor model
 of the same vendor, framed by the advisor's own instructions, and returns the advisor's text verbatim as the result.
 
@@ -20,7 +21,7 @@ import logging
 import threading
 from typing import Any, Callable, Optional
 
-from agent.anthropic_advisor import ADVISOR_PROVIDER, ADVISOR_TASK, ADVISOR_TOOL_NAME
+from agent.anthropic_advisor import ADVISOR_PROVIDER, ADVISOR_TASK, ADVISOR_TOOL_NAME, configured_advisor_model
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,7 @@ def advisor_section(config: Optional[dict]) -> dict:
 
 
 def advisor_model(config: Optional[dict]) -> str:
-    return str(advisor_section(config).get("model") or "").strip()
+    return configured_advisor_model(config)
 
 
 def _positive_int(value: Any) -> Optional[int]:

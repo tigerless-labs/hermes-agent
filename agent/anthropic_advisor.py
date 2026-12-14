@@ -1,7 +1,7 @@
 """Anthropic's advisor tool on the main conversation (Lara fork addition).
 
-The executor model consults a stronger advisor model inside the same Messages request. Off unless
-``advisor.model`` is configured; only on the native Anthropic API-key route and for Claude executors.
+The executor model consults a stronger advisor model inside the same Messages request. Off unless an
+advisor is on (``configured_advisor_model``); only on the native Anthropic API-key route and for Claude executors.
 The advisor's result is opaque (encrypted for newer advisors) and replays verbatim in its place,
 because the thinking blocks after it are signed against it. A request can end with ``pause_turn``
 while the advisor is still working; it is resent with the partial reply until the advisor answers. Each part is its
@@ -13,6 +13,7 @@ and recorded as its own row of the session's usage, on the advisor's model under
 import contextlib
 import copy
 import logging
+import threading
 from typing import Any, Callable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
@@ -32,10 +33,40 @@ ADVISOR_TASK = "advisor"
 ADVISOR_PROVIDER = "anthropic"
 
 
-def advisor_tool(config: Optional[dict]) -> Optional[dict[str, Any]]:
-    """The advisor tool definition from ``config["advisor"]``, or None when no advisor model is set."""
-    section = (config or {}).get("advisor") or {}
+_warned_unset_model = threading.Event()
+_SWITCH_WORDS = {"true": True, "on": True, "yes": True, "1": True, "false": False, "off": False, "no": False, "0": False}
+
+
+def _switched(value: Any) -> bool:
+    if isinstance(value, str):
+        return _SWITCH_WORDS.get(value.strip().lower(), False)
+    return bool(value)
+
+
+def configured_advisor_model(config: Optional[dict]) -> str:
+    """The advisor model both advisors use, or "" when none is on.
+
+    ``advisor.enabled`` is the switch: off, no advisor whatever model is written; on, the model must be written by
+    hand in ``advisor.model`` (no vendor default is picked), and on without one is logged and attaches nothing.
+    A config without the switch keeps the earlier rule: an advisor exactly when a model is written.
+    """
+    section = (config or {}).get("advisor")
+    section = section if isinstance(section, dict) else {}
     model = str(section.get("model") or "").strip()
+    if "enabled" not in section:
+        return model
+    if not _switched(section.get("enabled")):
+        return ""
+    if not model and not _warned_unset_model.is_set():
+        _warned_unset_model.set()
+        logger.warning("advisor is switched on but advisor.model is not set; no advisor is attached")
+    return model
+
+
+def advisor_tool(config: Optional[dict]) -> Optional[dict[str, Any]]:
+    """The advisor tool definition from ``config["advisor"]``, or None when no advisor is on."""
+    section = (config or {}).get("advisor") or {}
+    model = configured_advisor_model(config)
     if not model:
         return None
     tool: dict[str, Any] = {"type": ADVISOR_TOOL_TYPE, "name": ADVISOR_TOOL_NAME, "model": model}
