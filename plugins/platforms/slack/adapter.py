@@ -2625,6 +2625,10 @@ class SlackAdapter(BasePlatformAdapter):
             await client.chat_update(channel=stream.channel, ts=clicked_ts, text=title, blocks=ended)
             return
         try:
+            await client.api_call("chat.stopStream", json={"channel": stream.channel, "ts": clicked_ts})
+        except Exception as exc:
+            logger.debug("[Slack] Clicked task card %s already ended: %s", clicked_ts, exc)
+        try:
             await client.api_call("chat.delete", json={"channel": stream.channel, "ts": clicked_ts})
         except Exception as exc:
             logger.info("[Slack] Clicked task card %s not deleted: %s", clicked_ts, exc)

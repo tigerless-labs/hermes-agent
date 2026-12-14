@@ -288,6 +288,8 @@ async def test_a_clicked_card_ends_as_a_fresh_message_so_slack_marks_none_stoppe
     assert [task["task_id"] for task in plan["tasks"]] == [task["id"] for task in RUNNING]
     assert len(slack.of("chat.startStream")) == 1
     assert slack.of("chat.delete") == [{"channel": CHANNEL, "ts": "card-1"}]
+    order = [(name, payload.get("ts")) for name, payload in slack.calls if name in ("chat.stopStream", "chat.delete")]
+    assert order[-2:] == [("chat.stopStream", "card-1"), ("chat.delete", "card-1")]
     assert slack.statuses()[-1] == "active"
 
 
