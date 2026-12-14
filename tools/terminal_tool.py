@@ -387,6 +387,31 @@ def _task_kept_disk(container_task_id: str) -> str:
     return name if isinstance(name, str) else ""
 
 
+CHAT_VIEW_OVERRIDE = "chat_view"
+
+
+def shared_sandbox_enabled() -> bool:
+    """terminal.docker_shared_sandbox: the host may point several sessions at one sandbox key."""
+    return _tenv_bool("TERMINAL_DOCKER_SHARED_SANDBOX", "false")
+
+
+def kept_scratch_enabled() -> bool:
+    """terminal.docker_kept_scratch: /tmp and /var/tmp on the kept disk of a shared sandbox, no /home tmpfs."""
+    return _tenv_bool("TERMINAL_DOCKER_KEPT_SCRATCH", "false")
+
+
+def _task_chat_view(container_task_id: str) -> bool:
+    """Whether the sandbox keyed *container_task_id* serves several chats through a chat view: the host
+    registered ``chat_view`` for that key and terminal.docker_shared_sandbox is on."""
+    return shared_sandbox_enabled() and (_task_env_overrides.get(container_task_id) or {}).get(CHAT_VIEW_OVERRIDE) is True
+
+
+def drop_container_alias(task_id: str) -> None:
+    """Undo :func:`register_container_alias` for *task_id*: it resolves to its own sandbox again."""
+    with _container_alias_lock:
+        _container_aliases.pop(task_id, None)
+
+
 def _has_isolation_overrides(task_id: Optional[str]) -> bool:
     """True when *task_id* registered image/env_type overrides — the single
     "isolated RL/benchmark rollout" predicate shared by key resolution and

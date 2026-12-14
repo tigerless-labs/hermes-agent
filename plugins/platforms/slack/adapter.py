@@ -383,6 +383,9 @@ class _EndedTaskCard:
 
 _TASK_CARD_IN_REPLY_SECONDS = 60
 _EDITED_MESSAGE_STEER_SECONDS = 3600
+_EDITED_MESSAGE_STOP_WAIT_SECONDS = 30
+_EDITED_MESSAGE_STOP_POLL_SECONDS = 0.1
+_EDITED_MESSAGE_THREAD_READ_LIMIT = 200
 TASK_CARD_STOP_ACTION = "hermes_task_card_stop"
 AGENT_SESSIONS_FILE = "slack_agent_sessions.json"
 _NATIVE_AGENT_STOP_KEEPALIVE_SECONDS = 60
@@ -3003,7 +3006,7 @@ class SlackAdapter(BasePlatformAdapter):
             # Track sent ts (and the thread root) so thread replies get answered
             # without an @mention.
             sent_ts = last_result.get("ts") if last_result else None
-            self._remember_sent(team_id, sent_ts, thread_ts)
+            self._remember_sent(team_id, sent_ts, thread_ts, answer=bool((metadata or {}).get("notify")))
             return SendResult(success=True, message_id=sent_ts, raw_response=last_result)
         except Exception as e:  # pragma: no cover - defensive logging
             # Clear the status even when the failure preceded thread_ts resolution:
@@ -3019,8 +3022,15 @@ class SlackAdapter(BasePlatformAdapter):
                 success=False, error=str(e), retryable=_retryable,
                 retry_after=self._retry_after_from_exc(e) if _retryable else None)
 
-    def _remember_sent(self, team_id: str, sent_ts: Optional[str], thread_ts: Optional[str]) -> None:
-        """Track a sent ts (and its thread root) so replies in that thread wake the bot unmentioned."""
+    def _remember_sent(self, team_id: str, sent_ts: Optional[str], thread_ts: Optional[str], *,
+                       answer: bool = False) -> None:
+        """Track a sent ts (and its thread root) so replies in that thread wake the bot unmentioned; a turn's
+        final reply (``answer``) is also kept for ``extra.edited_message_reanswer``."""
+        if sent_ts and answer and self._edited_message_reanswer():
+            answers = self.__dict__.setdefault("_answer_markers", {})
+            answers[self._workspace_message_marker(team_id, sent_ts)] = True
+            while len(answers) > self._PROCESSED_MESSAGE_TS_MAX:
+                answers.pop(next(iter(answers)))
         if sent_ts:
             self._bot_message_ts.add(self._workspace_message_marker(team_id, sent_ts))
             if thread_ts:
@@ -3088,7 +3098,7 @@ class SlackAdapter(BasePlatformAdapter):
             message_id = message_id or (files_sent or {}).get("message_id")
         if thread_ts:
             await self.stop_typing(chat_id, metadata=metadata)
-        self._remember_sent(team_id, message_id, thread_ts)
+        self._remember_sent(team_id, message_id, thread_ts, answer=bool((metadata or {}).get("notify")))
         return SendResult(success=True, message_id=message_id)
 
     async def _send_files_only(self, chat_id: str, files: List[str], thread_ts: Optional[str],
@@ -5326,6 +5336,13 @@ class SlackAdapter(BasePlatformAdapter):
             fresh = time.time() - float(original_ts) <= self._edited_message_steer_seconds()
         except ValueError:
             fresh = False
+        if latest and fresh and self._edited_message_reanswer():
+            withdrawn = await self._withdraw_line_turn(source, team_id, channel_id, thread_ts, original_ts, author)
+            if withdrawn is None:
+                await self._keep_line_note(source, note)
+                return True
+            if withdrawn and self._extra_text("edited_message_withdrawn_note"):
+                note = f"{note}\n{self._extra_text('edited_message_withdrawn_note')}"
         if latest and fresh:
             await self.handle_message(MessageEvent(
                 text=note, message_type=MessageType.TEXT, source=source, raw_message=current,
@@ -5335,6 +5352,110 @@ class SlackAdapter(BasePlatformAdapter):
         else:
             await self._keep_line_note(source, note)
         return True
+
+    def _edited_message_reanswer(self) -> bool:
+        """``extra.edited_message_reanswer``: an edit of the author's latest message in a line, with only the
+        agent's posts for that line after it in the thread, stops the turn answering it, deletes those posts
+        and answers the edited text again (with ``extra.edited_message_note``)."""
+        return bool(self._extra_text("edited_message_note")) and self._extra_flag("edited_message_reanswer")
+
+    def _edited_message_stop_wait_seconds(self) -> float:
+        raw = self.config.extra.get("edited_message_stop_wait_seconds")
+        valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0
+        return float(raw) if valid else float(_EDITED_MESSAGE_STOP_WAIT_SECONDS)
+
+    def _withdraws_an_answer(self, team_id: str, posts: list[str]) -> bool:
+        answers = self.__dict__.get("_answer_markers", {})
+        return any(self._workspace_message_marker(team_id, ts) in answers for ts in posts)
+
+    async def _line_posts_after(
+        self, team_id: str, channel_id: str, thread_ts: Optional[str], original_ts: str, author: str,
+    ) -> Optional[tuple[list[str], bool]]:
+        """The agent's posts for ``author``'s line after ``original_ts`` in its thread, and whether anything
+        else was posted there after it; None when the thread cannot be read."""
+        own = {self._team_bot_user_ids.get(team_id) or self._bot_user_id, *self._team_bot_user_ids.values()}
+        own.discard(None)
+        client = self._get_client(channel_id, team_id=team_id or None)
+        try:
+            result = await client.conversations_replies(
+                channel=channel_id, ts=thread_ts or original_ts, oldest=original_ts, inclusive=False,
+                limit=_EDITED_MESSAGE_THREAD_READ_LIMIT, include_all_metadata=True)
+        except Exception:
+            logger.info("[Slack] The thread after an edited message could not be read", exc_info=True)
+            return None
+        posts, others = [], False
+        for msg in (result or {}).get("messages") or []:
+            ts = str(msg.get("ts") or "")
+            try:
+                after = float(ts) > float(original_ts)
+            except ValueError:
+                after = False
+            if not after:
+                continue
+            owner = self._line_of(msg)
+            if msg.get("user") in own and owner in (None, author):
+                posts.append(ts)
+            else:
+                others = True
+        return posts, others
+
+    def _line_turn_busy(self, session_key: str, runner: Any, team_id: str, channel_id: str,
+                        thread_ts: Optional[str], author: str) -> bool:
+        running = getattr(runner, "_running_agents", None) or {}
+        card_open = any(
+            not card.stopped and card.channel == channel_id and card.thread_ts == str(thread_ts or "")
+            and card.team_id == team_id and card.starter in ("", author)
+            for card in self._native_task_card_streams.values())
+        return session_key in running or session_key in self._active_sessions or card_open
+
+    async def _stop_line_turn(self, source: Any, team_id: str, channel_id: str, thread_ts: Optional[str],
+                              author: str) -> None:
+        """Stop the line's running turn as a stop command does and wait, within
+        ``extra.edited_message_stop_wait_seconds``, until it and its card have ended."""
+        runner = getattr(self, "gateway_runner", None)
+        interrupt = getattr(runner, "_interrupt_and_clear_session", None)
+        session_key_for = getattr(runner, "_session_key_for_source", None)
+        if not (callable(interrupt) and callable(session_key_for)):
+            return
+        session_key = session_key_for(source)
+        adapter_key = self._source_session_key(source)
+        running = getattr(runner, "_running_agents", None) or {}
+        if session_key not in running and adapter_key not in self._active_sessions:
+            return
+        from gateway.run import _INTERRUPT_REASON_STOP
+        logger.info("[Slack] An edit stops the turn answering it in %s", session_key)
+        await interrupt(session_key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
+                        invalidation_reason="edited_message")
+        deadline = time.monotonic() + self._edited_message_stop_wait_seconds()
+        while (self._line_turn_busy(session_key, runner, team_id, channel_id, thread_ts, author)
+               or adapter_key in self._active_sessions) and time.monotonic() < deadline:
+            await asyncio.sleep(_EDITED_MESSAGE_STOP_POLL_SECONDS)
+
+    async def _withdraw_line_turn(
+        self, source: Any, team_id: str, channel_id: str, thread_ts: Optional[str], original_ts: str, author: str,
+    ) -> Optional[bool]:
+        """Stop, then delete what the line posted after the edited message and its result reaction. None (and
+        nothing touched) when anyone else posted after it or the thread cannot be read; else whether an
+        answer was among the deleted posts."""
+        before = await self._line_posts_after(team_id, channel_id, thread_ts, original_ts, author)
+        if before is None or before[1]:
+            return None
+        await self._stop_line_turn(source, team_id, channel_id, thread_ts, author)
+        after = await self._line_posts_after(team_id, channel_id, thread_ts, original_ts, author)
+        posts = list(dict.fromkeys([*before[0], *(after[0] if after else [])]))
+        client = self._get_client(channel_id, team_id=team_id or None)
+        for ts in posts:
+            try:
+                await client.chat_delete(channel=channel_id, ts=ts)
+            except Exception as exc:
+                logger.info("[Slack] Post %s of an edited message's turn not deleted: %s", ts, exc)
+        for emoji in ("white_check_mark", "x"):
+            await self._react(channel_id, original_ts, emoji, team_id, remove=True)
+        is_dm = getattr(source, "chat_type", "") == "dm"
+        self._drop_ended_task_card(team_id, channel_id, thread_ts, self._thread_line_owner(
+            channel_id, thread_ts, author, team_id, is_dm=is_dm))
+        logger.info("[Slack] An edit withdrew %d post(s) and answers again", len(posts))
+        return self._withdraws_an_answer(team_id, posts)
 
     def _line_store(self) -> tuple[Any, Any]:
         """The gateway's session-key builder and session DB, where a line's notes and handed messages are kept."""

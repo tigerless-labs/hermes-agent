@@ -156,6 +156,7 @@ def _cleanup_inactive_envs(lifetime_seconds: int = 300):
         for task_id in list(_last_activity.keys()):
             if process_registry.has_active_processes(task_id):
                 _last_activity[task_id] = current_time
+        _keep_shared_sandboxes_of_running_processes(process_registry, current_time)
     except ImportError:
         pass
 
@@ -173,6 +174,17 @@ def _cleanup_inactive_envs(lifetime_seconds: int = 300):
         if env is not None:
             _clear_file_ops_cache(task_id)
             _teardown_env(env, task_id)
+
+
+def _keep_shared_sandboxes_of_running_processes(process_registry, current_time: float) -> None:
+    """terminal.docker_shared_sandbox: a process of any session pointed at a shared sandbox keeps it in use."""
+    from tools.terminal_tool import _last_activity, _resolve_container_task_id, shared_sandbox_enabled
+    if not shared_sandbox_enabled():
+        return
+    for owner in process_registry.running_owner_task_ids():
+        key = _resolve_container_task_id(owner)
+        if key in _last_activity:
+            _last_activity[key] = current_time
 
 
 def get_active_env(task_id: str):
