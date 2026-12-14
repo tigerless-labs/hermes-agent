@@ -18,7 +18,7 @@ from agent.usage_anchor import _anchor_matches
 
 logger = logging.getLogger(__name__)
 
-PROVIDER_COUNTERS = {"anthropic_messages": "agent.anthropic_token_count"}
+PROVIDER_COUNTERS = {"anthropic_messages": "agent.anthropic_token_count", "codex_responses": "agent.openai_token_count"}
 
 
 def _counting_timeout() -> Optional[float]:

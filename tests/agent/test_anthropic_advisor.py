@@ -331,3 +331,32 @@ def test_a_resumed_part_of_a_paused_turn_is_accounted_like_the_first(tmp_path):
     assert call.api_kwargs == {"messages": []}
     db.record_auxiliary_usage.assert_called_once()
     assert db.record_auxiliary_usage.call_args.args[1] == advisor.ADVISOR_TASK
+
+
+# ── the advisor switch ───────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("section,expected", [
+    ({"enabled": True, "model": "claude-sonnet-5-5"}, "claude-sonnet-5-5"),
+    ({"enabled": False, "model": "claude-sonnet-5-5"}, ""),
+    ({"enabled": True}, ""),
+    ({"enabled": True, "model": "  "}, ""),
+    ({"model": "claude-sonnet-5-5"}, "claude-sonnet-5-5"),
+    ({}, ""),
+])
+def test_the_switch_decides_and_an_advisor_on_needs_a_model_written_by_hand(section, expected):
+    assert advisor.configured_advisor_model({"advisor": section}) == expected
+
+
+@pytest.mark.parametrize("section", [{"enabled": False, "model": "claude-sonnet-5-5"}, {"enabled": True}])
+def test_with_the_switch_off_or_no_model_the_native_request_is_exactly_what_upstream_builds(section):
+    kwargs = built()
+    advisor.apply_advisor(kwargs, model=EXECUTOR, base_url=NATIVE, is_oauth=False,
+                          tool=advisor.advisor_tool({"advisor": section}))
+    assert kwargs == built()
+
+
+def test_an_advisor_switched_on_without_a_model_says_so_in_the_log(caplog, monkeypatch):
+    monkeypatch.setattr(advisor, "_warned_unset_model", __import__("threading").Event())
+    with caplog.at_level("WARNING"):
+        advisor.configured_advisor_model({"advisor": {"enabled": True}})
+    assert any("advisor" in r.getMessage() and "model" in r.getMessage() for r in caplog.records)
