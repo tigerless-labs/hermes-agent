@@ -80,6 +80,10 @@ try:
     from . import history_socket
 except ImportError:  # pragma: no cover - plugin loaded outside package context
     import history_socket  # type: ignore
+try:
+    from .quiet_threads import QuietThreadsMixin
+except ImportError:  # pragma: no cover - plugin loaded outside package context
+    from quiet_threads import QuietThreadsMixin  # type: ignore
 
 
 logger = logging.getLogger(__name__)
@@ -1091,7 +1095,7 @@ _SHARE_POLL_ATTEMPTS = 10
 _SHARE_POLL_SECONDS = 0.5
 
 
-class SlackAdapter(BasePlatformAdapter):
+class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
     """Slack bot adapter (Socket Mode).
     Needs SLACK_BOT_TOKEN (xoxb-, API calls) and SLACK_APP_TOKEN (xapp-, Socket Mode). DMs +
     mention-gated channels, threads, attachments, slash commands, status text."""
@@ -1203,6 +1207,7 @@ class SlackAdapter(BasePlatformAdapter):
         self._reacting_message_ids: set = set()
         # cue_writes_in_background (fork, Lara): an in-flight 👀 per message marker, awaited before its swap.
         self._eyes_in_flight: dict = {}
+        self._init_quiet_threads()
         # Active Assistant statuses by (team_id, channel_id, thread_ts) so cleanup
         # can't clear an overlapping Slack Connect workspace; evicted oldest-thread-first.
         self._active_status_threads: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -2035,6 +2040,7 @@ class SlackAdapter(BasePlatformAdapter):
     async def disconnect(self) -> None:
         """Disconnect from Slack."""
         self._running = False
+        await self._drop_quiet_holds()
         # Seal dangling native streams so no live-typing indicator survives a restart.
         for key, stream in list(self._active_streams.items()):
             await self._seal_stream(key, stream)
@@ -3980,6 +3986,7 @@ class SlackAdapter(BasePlatformAdapter):
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Swap the in-progress reaction for a final success/failure reaction."""
+        await self._quiet_turn_done(event)
         target = self._reacting_target(event)
         if target is None:
             return
@@ -5469,6 +5476,8 @@ class SlackAdapter(BasePlatformAdapter):
                 (_bot_profile.get("name") if isinstance(_bot_profile, dict) else "") or "",
                 event.get("channel", ""), event.get("ts", ""), event.get("thread_ts", ""))
         if event.get("subtype") == "message_changed":
+            if await self._quiet_edit_taken(event, payload):
+                return None
             if await self._edit_reaches_its_line(event, payload):
                 return None
             event = self._normalize_changed_message(event)
@@ -5480,7 +5489,8 @@ class SlackAdapter(BasePlatformAdapter):
         # the same ts must not suppress each other.
         event_ts = event.get("_slack_changed_event_ts") or event.get("ts", "")
         dedup_team_id = self._event_team_id(event, payload)
-        if event_ts and self._dedup.is_duplicate(self._workspace_event_id(dedup_team_id, event_ts)):
+        if event_ts and not self._quiet_released(dedup_team_id, event_ts) \
+                and self._dedup.is_duplicate(self._workspace_event_id(dedup_team_id, event_ts)):
             return None
         channel_id = event.get("channel", "")
         if self._is_ignored_channel(channel_id):
@@ -5642,6 +5652,12 @@ class SlackAdapter(BasePlatformAdapter):
             await self._keep_handed_message(team_id, channel_id, thread_ts, user_id, _claim_ts, is_dm=is_dm)
         self._drop_ended_task_card(
             team_id, channel_id, thread_ts, self._thread_line_owner(channel_id, thread_ts, user_id, team_id, is_dm=is_dm))
+        if await self._quiet_hold_taken(
+                event, payload, team_id=dedup_team_id, channel_id=channel_id, thread_ts=event_thread_ts or "",
+                user_id=user_id, ts=ts, is_dm=is_dm, in_shared_thread=is_thread_reply and not is_one_to_one_dm,
+                addressed=is_mentioned or is_command_text or force_process, routing_text=routing_text,
+                bot_uid=bot_uid):
+            return
         if is_mentioned:
             text, original_text, command_probe_text, is_command_text = self._apply_bot_mention(
                 text, original_text, command_probe_text, is_command_text, bot_uid, thread_ts,
@@ -7027,7 +7043,8 @@ class SlackAdapter(BasePlatformAdapter):
         """
         bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
         if line_owner and without_own and after_ts:
-            after_ts = _line_seen_through(messages, line_owner, current_ts, after_ts)
+            after_ts = _line_seen_through(
+                messages, line_owner, current_ts, after_ts, unread=self._quiet_unread_for(team_id, current_ts))
         context_parts = []
         parent_text = ""
         for msg in messages:
@@ -8040,17 +8057,20 @@ async def _message_ts_of_upload(client, file_obj: Dict[str, Any], chat_id: str) 
 
 
 
-def _line_seen_through(messages: list, line_owner: str, current_ts: str, after_ts: str) -> str:
+def _line_seen_through(
+        messages: list, line_owner: str, current_ts: str, after_ts: str, unread: Any = ()) -> str:
     """How far a line has read: its watermark, or its owner's last message before this one when later.
-    Every message of the owner was a turn of the line, which read the thread up to it; a line's first turn
-    runs before its session exists, so that turn's watermark is never stored."""
+    Every message of the owner was a turn of the line, which read the thread up to it, except ``unread``
+    (held while the thread went quiet, ``thread_quiet_seconds``); a line's first turn runs before its
+    session exists, so that turn's watermark is never stored."""
     def _ts(value: str) -> float:
         try:
             return float(value)
         except (TypeError, ValueError):
             return 0.0
     owned = [m.get("ts", "") for m in messages
-             if m.get("user") == line_owner and _ts(m.get("ts", "")) < _ts(current_ts)]
+             if m.get("user") == line_owner and _ts(m.get("ts", "")) < _ts(current_ts)
+             and m.get("ts", "") not in unread]
     return max([after_ts, *owned], key=_ts)
 
 
