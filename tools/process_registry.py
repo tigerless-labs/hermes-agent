@@ -2479,6 +2479,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin):
         delegate child's own background work (#120546)."""
         return self._any_running(lambda s: s.owner_task_id == task_id)
 
+    def running_owner_task_ids(self) -> set[str]:
+        """Raw spawning owners of every running process."""
+        with self._lock:
+            return {s.owner_task_id for s in self._running.values() if not s.exited and s.owner_task_id}
+
     def running_owned_by(self, owner_task_id: str) -> list[ProcessSession]:
         """Running processes whose RAW spawning owner is ``owner_task_id``."""
         with self._lock:

@@ -55,6 +55,26 @@ KEPT_DISKS_DIR = "kept-disks"
 KEPT_DISK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}")
 
 
+# terminal.docker_kept_scratch: a shared session sandbox (chat_view) carrying a kept disk keeps /tmp and /var/tmp on
+# that disk too, emptied when the sandbox starts, and no sandbox mounts the /home tmpfs (HOME is /root).
+KEPT_SCRATCH_PARTS = (("tmp", "/tmp"), ("var-tmp", "/var/tmp"))
+_HOME_TMPFS = ["--tmpfs", "/home:rw,exec,size=1g"]
+
+
+def _without_tmpfs(args: list[str], targets) -> list[str]:
+    kept: list[str] = []
+    skip = False
+    for i, arg in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if arg == "--tmpfs" and i + 1 < len(args) and args[i + 1].split(":", 1)[0] in targets:
+            skip = True
+            continue
+        kept.append(arg)
+    return kept
+
+
 def kept_disk_dirs(name: str) -> Optional[tuple[str, str]]:
     """``(home, workspace)`` of the kept disk *name*, or None when the name is not a plain kept-disk name."""
     if not isinstance(name, str) or not KEPT_DISK_NAME.fullmatch(name):
@@ -597,6 +617,14 @@ def _readonly_skill_mount_args() -> list[str]:
     return args
 
 
+def _readonly_skill_mount_args_without_caches() -> list[list[str]]:
+    """The credential and skill mounts of :func:`_readonly_skill_mount_args`, without the chat caches."""
+    args = _readonly_skill_mount_args()
+    from tools.credential_files import get_cache_directory_mounts
+    caches = {f"{entry['host_path']}:{entry['container_path']}:ro" for entry in get_cache_directory_mounts()}
+    return [["-v", spec] for flag, spec in zip(args[::2], args[1::2]) if spec not in caches]
+
+
 def _host_user_args(run_as_host_user: bool) -> list[str]:
     """``--user uid:gid`` so bind-mount writes are owned by the host user, not root. Without
     POSIX ids fall back to the full cap set — the image's init may still need to drop privileges."""
@@ -698,7 +726,9 @@ class DockerEnvironment(BaseEnvironment):
         shared_container_key: str = "",
         snap_compat: bool = False,
         image_pinned: bool = False,
-        kept_disk: str = ""):
+        kept_disk: str = "",
+        chat_view: bool = False,
+        kept_scratch: bool = False):
         if cwd == "~":
             cwd = "/root"
         super().__init__(cwd=cwd, timeout=timeout)
@@ -716,6 +746,11 @@ class DockerEnvironment(BaseEnvironment):
         self._workspace_dir: Optional[str] = None
         self._home_dir: Optional[str] = None
         self._kept_disk_dirs = kept_disk_dirs(kept_disk) if kept_disk else None
+        self._kept_scratch = kept_scratch
+        self._chat_view = None
+        if chat_view:
+            from tools.environments.chat_view import ChatView
+            self._chat_view = ChatView()
         logger.info("DockerEnvironment volumes: %s", volumes)
         if volumes is not None and not isinstance(volumes, list):
             logger.warning("docker_volumes config is not a list: %r", volumes)
@@ -732,7 +767,8 @@ class DockerEnvironment(BaseEnvironment):
                 mount, cwd)
             cwd = mount
             self.cwd = mount
-        volume_args.extend(_readonly_skill_mount_args())
+        volume_args.extend(_readonly_skill_mount_args() if self._chat_view is None
+                           else self._chat_view_mount_args())
         egress_label, egress_volume_args, egress_host_args, env_args, validated_extra = (
             self._egress_and_env_args(extra_args))
         volume_args.extend(egress_volume_args)
@@ -756,6 +792,8 @@ class DockerEnvironment(BaseEnvironment):
                 image)
         security_args = _build_security_args(
             run_as_host_user and bool(user_args), run_exec=image_uses_s6_init, snap_compat=snap_compat)
+        if self._scratch_on_disk():
+            security_args = _without_tmpfs(security_args, {target for _, target in KEPT_SCRATCH_PARTS})
         self._snap_compat = snap_compat
         if snap_compat:
             logger.warning(
@@ -796,6 +834,7 @@ class DockerEnvironment(BaseEnvironment):
             task_label, profile_name, egress_label, network)
         if not reused:
             self._container_id = self._docker_run(cwd)
+            self._empty_kept_scratch()
 
         # Init-time env forwarding args seed the snapshot.
         self._init_env_args = self._build_init_env_args()
@@ -940,10 +979,15 @@ class DockerEnvironment(BaseEnvironment):
             if mount_workspace:
                 os.makedirs(kept_workspace, exist_ok=True)
                 writable_args += ["-v", f"{kept_workspace}:/workspace"]
-            writable_args += ["--tmpfs", "/home:rw,exec,size=1g"]
+            if self._scratch_on_disk():
+                disk = os.path.dirname(kept_home)
+                for part, target in KEPT_SCRATCH_PARTS:
+                    os.makedirs(os.path.join(disk, part), exist_ok=True)
+                    writable_args += ["-v", f"{os.path.join(disk, part)}:{target}"]
+            writable_args += [] if getattr(self, "_kept_scratch", False) else _HOME_TMPFS
         else:
             writable_args += ["--tmpfs", "/workspace:rw,exec,size=10g"] if mount_workspace else []
-            writable_args += ["--tmpfs", "/home:rw,exec,size=1g", "--tmpfs", "/root:rw,exec,size=1g"]
+            writable_args += ([] if getattr(self, "_kept_scratch", False) else _HOME_TMPFS) + ["--tmpfs", "/root:rw,exec,size=1g"]
 
         if bind_target:
             logger.info("Mounting configured host cwd to %s: %s", bind_target, host_cwd_abs)
@@ -1304,6 +1348,32 @@ class DockerEnvironment(BaseEnvironment):
                 running = (cid, state)
         return running or first
 
+    def _scratch_on_disk(self) -> bool:
+        return bool(getattr(self, "_kept_scratch", False) and getattr(self, "_chat_view", None) is not None
+                    and getattr(self, "_kept_disk_dirs", None))
+
+    def _chat_view_mount_args(self) -> list[str]:
+        """The read-only credential and skill mounts, with this sandbox's chat view in place of the chat caches."""
+        args: list[str] = []
+        for entry in _readonly_skill_mount_args_without_caches():
+            args.extend(entry)
+        return args + self._chat_view.mount_args()
+
+    def _before_execute(self) -> None:
+        if getattr(self, "_chat_view", None) is not None:
+            self._chat_view.sync_current_chat()
+
+    def _empty_kept_scratch(self) -> None:
+        """A fresh sandbox starts with empty /tmp and /var/tmp; the disk's root-owned leftovers only go from inside."""
+        if not self._scratch_on_disk() or not self._container_id:
+            return
+        targets = " ".join(target for _, target in KEPT_SCRATCH_PARTS)
+        try:
+            run_capture([self._docker_exe, "exec", self._container_id, "sh", "-c",
+                         f"find {targets} -mindepth 1 -delete"], timeout=60)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            logger.warning("Could not empty the kept /tmp of %s: %s", self._container_id[:12], e)
+
     def _remove_bind_dirs(self) -> None:
         for d in (self._workspace_dir, self._home_dir):
             if d:
@@ -1355,6 +1425,8 @@ class DockerEnvironment(BaseEnvironment):
         t.start()
         self._cleanup_thread = t
         self._container_id = None
+        if getattr(self, "_chat_view", None) is not None:
+            self._chat_view.remove()
 
         # Bind-mount dirs are the container's filesystem state; only drop them
         # once the container itself is removed.
