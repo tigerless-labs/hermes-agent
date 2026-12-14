@@ -4305,7 +4305,8 @@ class GatewayRunner(
             cron_session="",
             group_chat=group_chat_value(context.source),
             origin_message_id=str(getattr(context.source, "origin_message_id", None) or ""),
-            event_proof=getattr(context.source, "event_proof", None) or "")
+            event_proof=getattr(context.source, "event_proof", None) or "",
+            unaddressed="1" if getattr(context.source, "unaddressed", None) is True else "")
 
     def _clear_session_env(self, tokens: list) -> None:
         """Restore session context variables to their pre-handler values."""

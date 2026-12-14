@@ -6001,6 +6001,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
                 thread_ts=event_thread_ts, team_id=team_id, user_id=user_id, text=routing_text,
                 bot_uid=bot_uid))
         msg_event.source.event_proof = _event_proof_of(payload)
+        msg_event.source.unaddressed = self._quiet_unaddressed(dedup_team_id, ts, msg_event.reply_expected)
         if self._slack_group_chat_flag():
             msg_event.source.group_chat = await self._is_group_chat(
                 is_one_to_one_dm=is_one_to_one_dm, is_dm=is_dm, channel_id=channel_id, team_id=team_id,
