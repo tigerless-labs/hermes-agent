@@ -472,3 +472,76 @@ async def test_the_stop_log_names_when_slack_saw_the_click_and_only_a_well_forme
     stops = [record.getMessage() for record in caplog.records if "Agent Stop" in record.getMessage()]
     assert "clicked at 1796761371.750829" in stops[0]
     assert "forged" not in stops[1] and "clicked at -" in stops[1]
+
+
+# ── the card as a message (``extra.task_card_as_message``) ─────────────────────────────────────────
+
+
+MESSAGE_CARD = {"task_card_as_message": True, "task_card_done_title": "Worked for {duration}",
+                "task_card_stopped_title": "Stopped after {duration}", "task_card_close_open_tasks": True}
+
+
+@pytest.mark.asyncio
+async def test_a_message_card_is_posted_once_and_edited_never_streamed():
+    slack = Slack()
+    adapter = _adapter(slack, **MESSAGE_CARD)
+    _run(adapter, STARTER)
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
+    await adapter.send_native_task_card_progress(CHANNEL, [dict(RUNNING[0], status="complete")], metadata=METADATA)
+    [posted] = slack.of("chat.postMessage")
+    assert posted["thread_ts"] == THREAD and posted["blocks"][0]["type"] == "plan"
+    assert [task["status"] for task in slack.of("chat.update")[-1]["blocks"][0]["tasks"]] == ["complete"]
+    assert not [name for name, _ in slack.calls if name.endswith("Stream")]
+    await _ticks()
+    assert slack.statuses()[-1] == "processing"
+
+
+@pytest.mark.asyncio
+async def test_a_click_ends_the_message_card_in_place_titled_stopped_with_running_tasks_closed():
+    slack = Slack()
+    adapter = _adapter(slack, **MESSAGE_CARD)
+    _run(adapter, STARTER)
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
+    await _click(adapter, OTHER)
+    ended = slack.of("chat.update")[-1]
+    assert ended["ts"] == "posted-1" and ended["blocks"][0]["title"].startswith("Stopped after")
+    assert all(task["status"] != "in_progress" for task in ended["blocks"][0]["tasks"])
+    assert len(slack.of("chat.postMessage")) == 1 and not slack.of("chat.delete")
+    assert slack.statuses()[-1] == "active"
+    await adapter.stop_native_task_card_progress(CHANNEL, metadata=METADATA, title="Stopped after 3s")
+    assert slack.of("chat.update")[-1] == ended
+
+
+@pytest.mark.asyncio
+async def test_the_click_puts_the_session_back_to_active_before_the_turn_is_interrupted():
+    slack = Slack()
+    adapter = _adapter(slack, **MESSAGE_CARD)
+    _run(adapter, STARTER)
+    seen = []
+    adapter.gateway_runner._interrupt_and_clear_session.side_effect = lambda *a, **k: seen.append(slack.statuses())
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
+    await _click(adapter, OTHER)
+    assert seen and seen[0][-1] == "active"
+
+
+@pytest.mark.asyncio
+async def test_a_click_before_the_turn_is_running_stops_it_once_it_starts():
+    slack = Slack()
+    adapter = _adapter(slack, native_agent_stop_wait_seconds=1)
+    adapter._processing_session_threads.add(adapter._workspace_thread_key(TEAM, CHANNEL, THREAD))
+
+    async def turn_starts_later():
+        await _ticks(5)
+        return _run(adapter, STARTER)
+
+    later = asyncio.ensure_future(turn_starts_later())
+    await _click(adapter, OTHER)
+    assert adapter.gateway_runner.interrupted() == [await later]
+
+
+@pytest.mark.asyncio
+async def test_a_click_on_a_thread_with_nothing_starting_waits_for_nothing():
+    slack = Slack()
+    adapter = _adapter(slack, native_agent_stop_wait_seconds=30)
+    await asyncio.wait_for(_click(adapter, OTHER), timeout=1)
+    assert adapter.gateway_runner.interrupted() == [] and slack.statuses() == ["active"]

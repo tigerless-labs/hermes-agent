@@ -368,6 +368,7 @@ class _NativeTaskCardStream:
     stop_button: bool = False
     keepalive: Optional[asyncio.Task] = None
     stop_clicked: bool = False
+    opened_at: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -384,6 +385,8 @@ _EDITED_MESSAGE_STEER_SECONDS = 3600
 TASK_CARD_STOP_ACTION = "hermes_task_card_stop"
 AGENT_SESSIONS_FILE = "slack_agent_sessions.json"
 _NATIVE_AGENT_STOP_KEEPALIVE_SECONDS = 60
+_NATIVE_AGENT_STOP_WAIT_SECONDS = 5
+_NATIVE_AGENT_STOP_WAIT_POLL_SECONDS = 0.1
 _SLACK_TEAM_ID = re.compile(r"T[A-Z0-9]{2,31}")
 _SLACK_CONVERSATION_ID = re.compile(r"[CDG][A-Z0-9]{2,63}")
 _SLACK_PERSON_ID = re.compile(r"[UW][A-Z0-9]{2,63}")
@@ -2403,21 +2406,56 @@ class SlackAdapter(BasePlatformAdapter):
         if not self._is_interactive_user_authorized(user_id, channel_id=channel, team_id=team_id):
             logger.warning("[Slack] Unauthorized agent Stop by %s - ignoring", user_id)
             return
-        for card in self._open_cards_in_thread((team_id, channel, thread_ts)):
+        released = asyncio.ensure_future(self._set_agent_session_status(team_id, channel, thread_ts, "active"))
+        await asyncio.sleep(0)
+        cards = self._open_cards_in_thread((team_id, channel, thread_ts))
+        for card in cards:
             card.stop_clicked = True
-        source, keys = self._running_thread_turns(team_id, channel, thread_ts, user_id)
+        source, keys = await self._thread_turns_once_registered(team_id, channel, thread_ts, user_id)
         interrupt = getattr(getattr(self, "gateway_runner", None), "_interrupt_and_clear_session", None)
-        if not keys or not callable(interrupt):
-            await self._set_agent_session_status(team_id, channel, thread_ts, "active")
+        if keys and callable(interrupt):
+            from gateway.run import _INTERRUPT_REASON_STOP
+            clicked_at = event.get("event_ts")
+            clicked_at = clicked_at if isinstance(clicked_at, str) and _SLACK_TS.fullmatch(clicked_at) else "-"
+            logger.info("[Slack] Agent Stop in %s/%s by %s (clicked at %s): %d turn(s)", channel, thread_ts,
+                        user_id, clicked_at, len(keys))
+            for key in keys:
+                await interrupt(key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
+                                invalidation_reason="agent_session_stopped")
+        if self.native_task_card_as_message():
+            await asyncio.gather(*(self._freeze_clicked_card(card) for card in cards), return_exceptions=True)
+        await released
+
+    async def _thread_turns_once_registered(self, team_id: str, channel: str, thread_ts: str,
+                                            user_id: str) -> tuple[Any, list[str]]:
+        """A click that lands while the thread's turn is being set up (the session already ``processing``, the
+        turn not yet running) waits up to ``extra.native_agent_stop_wait_seconds`` for that turn."""
+        source, keys = self._running_thread_turns(team_id, channel, thread_ts, user_id)
+        place = self._workspace_thread_key(team_id, channel, thread_ts)
+        deadline = time.monotonic() + self._native_agent_stop_wait_seconds()
+        while not keys and place in self._processing_session_threads and time.monotonic() < deadline:
+            await asyncio.sleep(_NATIVE_AGENT_STOP_WAIT_POLL_SECONDS)
+            source, keys = self._running_thread_turns(team_id, channel, thread_ts, user_id)
+        return source, keys
+
+    def _native_agent_stop_wait_seconds(self) -> float:
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        raw = extra.get("native_agent_stop_wait_seconds")
+        valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0
+        return float(raw) if valid else float(_NATIVE_AGENT_STOP_WAIT_SECONDS)
+
+    async def _freeze_clicked_card(self, card: "_NativeTaskCardStream") -> None:
+        """The clicked card ends at once, titled as stopped with its running tasks closed, before the turn's own
+        cleanup reaches it."""
+        title = self.native_task_card_final_title(time.monotonic() - card.opened_at, stopped=True)
+        if not title:
             return
-        from gateway.run import _INTERRUPT_REASON_STOP
-        clicked_at = event.get("event_ts")
-        clicked_at = clicked_at if isinstance(clicked_at, str) and _SLACK_TS.fullmatch(clicked_at) else "-"
-        logger.info("[Slack] Agent Stop in %s/%s by %s (clicked at %s): %d turn(s)", channel, thread_ts, user_id,
-                    clicked_at, len(keys))
-        for key in keys:
-            await interrupt(key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
-                            invalidation_reason="agent_session_stopped")
+        if self.native_task_card_closes_open_tasks():
+            card.last_tasks = [self._task_card_chunk({**task, "status": "error"}) if task.get("status") == "in_progress"
+                               else task for task in card.last_tasks]
+        key = next((key for key, open_card in self._native_task_card_streams.items() if open_card is card), None)
+        if key is not None:
+            await self._stop_native_task_card_stream(key, card, title)
 
     def _agent_sessions_path(self) -> "_Path":
         from hermes_constants import get_hermes_home
@@ -2710,11 +2748,14 @@ class SlackAdapter(BasePlatformAdapter):
             try:
                 client = self._get_client(chat_id, team_id=stream.team_id)
                 opening = not stream.stream_ts
+                chunks: list[dict[str, Any]] = [{"type": "plan_update", "title": str(title)[:256]}]
+                chunks.extend(self._task_card_chunk(task) for task in tasks)
+                if self.native_task_card_as_message():
+                    await self._publish_task_card_message(client, key, stream, str(title), chunks[1:])
+                    return SendResult(success=True, message_id=stream.stream_ts)
                 if opening:
                     await self._start_native_task_card_stream(client, stream, metadata)
                     self._agent_session_opened(key, stream)
-                chunks: list[dict[str, Any]] = [{"type": "plan_update", "title": str(title)[:256]}]
-                chunks.extend(self._task_card_chunk(task) for task in tasks)
                 stop_chunk = self._task_card_stop_chunk(stream)
                 opening_chunks = [stop_chunk] if stop_chunk else []
                 # chunks-only: Slack rejects markdown_text alongside chunks
@@ -2749,6 +2790,33 @@ class SlackAdapter(BasePlatformAdapter):
             except Exception as exc:  # pragma: no cover - defensive logging
                 logger.error("[Slack] Native task-card progress error: %s", exc, exc_info=True)
                 return SendResult(success=False, error=str(exc), retryable=True)
+
+    def native_task_card_as_message(self) -> bool:
+        """``extra.task_card_as_message``: the card is a message posted once and edited in place, never a stream, so a
+        click on Slack's Stop finds no streaming message to mark "(stopped)" and the card ends where it stands."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return self._truthy_config(extra.get("task_card_as_message", False))
+
+    async def _publish_task_card_message(self, client, key: tuple, stream: "_NativeTaskCardStream", title: str,
+                                         tasks: list[dict[str, Any]]) -> None:
+        plan = [_ended_card_plan(title, tasks)]
+        if not stream.stream_ts:
+            posted = await client.chat_postMessage(channel=stream.channel, thread_ts=stream.thread_ts, text=title,
+                                                   blocks=plan)
+            stream.stream_ts = str(posted.get("ts") or "") if hasattr(posted, "get") else ""
+            if not stream.stream_ts:
+                raise RuntimeError("Slack chat.postMessage returned no timestamp")
+            stream.last_tasks = tasks
+            self._agent_session_opened(key, stream)
+            return
+        try:
+            await client.chat_update(channel=stream.channel, ts=stream.stream_ts, text=title, blocks=plan)
+        except Exception as exc:
+            if not _slack_error_is(exc, "ratelimited"):
+                raise
+            logger.debug("[Slack] Task card %s edit skipped (rate limited); the next edit carries it", stream.stream_ts)
+            return
+        stream.last_tasks = tasks
 
     @staticmethod
     async def _start_native_task_card_stream(
@@ -2798,7 +2866,11 @@ class SlackAdapter(BasePlatformAdapter):
                 if self._app and stream.stream_ts:
                     client = self._get_client(stream.channel, team_id=stream.team_id)
                     try:
-                        if stream.stop_clicked and title:
+                        if self.native_task_card_as_message():
+                            if title:
+                                await client.chat_update(channel=stream.channel, ts=stream.stream_ts, text=title,
+                                                         blocks=[_ended_card_plan(title, stream.last_tasks)])
+                        elif stream.stop_clicked and title:
                             await self._end_clicked_task_card_anew(client, stream, payload["chunks"][0], metadata)
                         else:
                             await client.api_call("chat.stopStream", json=payload)
