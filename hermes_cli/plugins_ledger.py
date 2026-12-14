@@ -297,6 +297,7 @@ class PluginLedgerMixin:
         self._context_engine = None
         self._session_visibility = None
         self._thread_line_record = None
+        self._final_reply_blocks = None
         with self._hook_timeout_lock:
             self._hook_running_callbacks.clear()
             self._hook_abandoned.clear()

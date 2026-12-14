@@ -138,7 +138,8 @@ def _build_local_env(*, cwd, timeout, local_config=None, **_):
 
 def _build_docker_env(*, image, cwd, timeout, cc, task_id, host_cwd, **_):
     from tools.terminal_tool import (_docker_session_isolation_enabled, _has_isolation_overrides,
-                                     _maybe_reap_docker_orphans, _task_kept_disk)
+                                     _maybe_reap_docker_orphans, _task_chat_view, _task_kept_disk,
+                                     kept_scratch_enabled)
     # One-shot reaper for labeled containers orphaned by prior Hermes processes that died before
     # atexit (SIGKILL / OOM / closed terminal); ``terminal.docker_orphan_reaper: false`` disables it.
     _maybe_reap_docker_orphans(cc)
@@ -153,6 +154,11 @@ def _build_docker_env(*, image, cwd, timeout, cc, task_id, host_cwd, **_):
     kept_disk = _task_kept_disk(task_id) if session_scoped else ""
     if kept_disk:
         kwargs["kept_disk"] = kept_disk
+    if session_scoped and _task_chat_view(task_id):
+        kwargs["chat_view"] = True
+        kwargs["kept_scratch"] = kept_scratch_enabled()
+    elif session_scoped and kept_scratch_enabled():
+        kwargs["kept_scratch"] = True
     docker_env_obj = _DockerEnvironment(image=image, cwd=cwd, timeout=timeout, task_id=task_id, host_cwd=host_cwd,
                                         **_resources(cc), **kwargs)
     # Marker read by is_persistent_env(): a session-scoped container survives BETWEEN turns (skip
