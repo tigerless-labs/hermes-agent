@@ -271,6 +271,50 @@ async def test_after_a_click_the_session_is_not_held_processing_again():
 
 
 @pytest.mark.asyncio
+async def test_a_clicked_card_ends_as_a_fresh_message_so_slack_marks_none_stopped():
+    slack = Slack()
+    adapter = _adapter(slack)
+    key = _run(adapter, STARTER)
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
+    await _click(adapter, OTHER)
+    _end(adapter, key)
+    await adapter.stop_native_task_card_progress(CHANNEL, metadata=METADATA, title="Stopped after 4s")
+    clicked, fresh = slack.of("chat.startStream"), slack.of("chat.stopStream")[-1]
+    assert len(clicked) == 2
+    assert fresh["ts"] == "card-2" and fresh["chunks"][0] == {"type": "plan_update", "title": "Stopped after 4s"}
+    assert [task["id"] for task in fresh["chunks"][1:]] == [task["id"] for task in RUNNING]
+    assert slack.of("chat.delete") == [{"channel": CHANNEL, "ts": "card-1"}]
+    assert slack.statuses()[-1] == "active"
+
+
+@pytest.mark.asyncio
+async def test_a_card_nobody_clicked_ends_in_place():
+    slack = Slack()
+    adapter = _adapter(slack)
+    _run(adapter, STARTER)
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
+    await adapter.stop_native_task_card_progress(CHANNEL, metadata=METADATA, title="Stopped after 4s")
+    assert len(slack.of("chat.startStream")) == 1 and not slack.of("chat.delete")
+    assert slack.of("chat.stopStream")[-1]["ts"] == "card-1"
+
+
+@pytest.mark.asyncio
+async def test_a_clicked_card_that_cannot_be_posted_anew_stays_and_carries_the_end_title():
+    slack = Slack()
+    adapter = _adapter(slack)
+    key = _run(adapter, STARTER)
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
+    await _click(adapter, OTHER)
+    _end(adapter, key)
+    slack.failing.add("chat.startStream")
+    await adapter.stop_native_task_card_progress(CHANNEL, metadata=METADATA, title="Stopped after 4s")
+    assert not slack.of("chat.delete")
+    assert [update["ts"] for update in slack.of("chat.update")] == ["card-1"]
+    assert "Stopped after 4s" in json.dumps(slack.of("chat.update")[-1]["blocks"])
+    assert slack.statuses()[-1] == "active"
+
+
+@pytest.mark.asyncio
 async def test_a_card_whose_turn_stopped_running_ends_and_puts_the_session_back():
     slack = Slack()
     adapter = _adapter(slack)

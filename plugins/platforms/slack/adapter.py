@@ -2602,6 +2602,33 @@ class SlackAdapter(BasePlatformAdapter):
             "channel": stream.channel, "ts": stream.stream_ts, "chunks": [title_chunk, *stream.last_tasks]})
         await self._delete_sealed_task_card(client, stream.channel, sealed_ts)
 
+    async def _end_clicked_task_card_anew(
+        self, client, stream: "_NativeTaskCardStream", title_chunk: dict[str, Any],
+        metadata: Optional[dict[str, Any]]) -> None:
+        """Slack marks the card a Stop click ended as stopped, shown under it; the card ends as a fresh message
+        with its end title and last tasks and the marked one goes. Unable to post anew, the marked card keeps
+        the end title."""
+        clicked_ts = stream.stream_ts
+        try:
+            await client.api_call("chat.stopStream", json={"channel": stream.channel, "ts": clicked_ts})
+        except Exception as exc:
+            logger.debug("[Slack] Clicked task card %s already ended: %s", clicked_ts, exc)
+        stream.stream_ts = ""
+        try:
+            await self._start_native_task_card_stream(client, stream, metadata)
+            await client.api_call("chat.stopStream", json={
+                "channel": stream.channel, "ts": stream.stream_ts, "chunks": [title_chunk, *stream.last_tasks]})
+        except Exception as exc:
+            logger.info("[Slack] Clicked task card %s not posted anew: %s", clicked_ts, exc)
+            stream.stream_ts = clicked_ts
+            await client.chat_update(channel=stream.channel, ts=clicked_ts, text=title_chunk["title"],
+                                     blocks=[_ended_card_plan(title_chunk["title"], stream.last_tasks)])
+            return
+        try:
+            await client.api_call("chat.delete", json={"channel": stream.channel, "ts": clicked_ts})
+        except Exception as exc:
+            logger.info("[Slack] Clicked task card %s not deleted: %s", clicked_ts, exc)
+
     def native_task_card_end_outlives_cancel(self) -> bool:
         """``extra.task_card_end_outlives_cancel``: a stopped turn's card finishes ending (open tasks closed, end
         title) even when the turn's cleanup cancels the card task while it ends."""
@@ -2752,7 +2779,10 @@ class SlackAdapter(BasePlatformAdapter):
                 if self._app and stream.stream_ts:
                     client = self._get_client(stream.channel, team_id=stream.team_id)
                     try:
-                        await client.api_call("chat.stopStream", json=payload)
+                        if stream.stop_clicked and title:
+                            await self._end_clicked_task_card_anew(client, stream, payload["chunks"][0], metadata)
+                        else:
+                            await client.api_call("chat.stopStream", json=payload)
                     except Exception as exc:
                         if not (title and _slack_error_is(exc, "message_not_in_streaming_state")
                                 and self.native_task_card_replaces_sealed()):
