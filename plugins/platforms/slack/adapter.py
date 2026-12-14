@@ -370,6 +370,10 @@ class _NativeTaskCardStream:
     last_tasks: list[dict[str, Any]] = field(default_factory=list)
     starter: str = ""
     stop_button: bool = False
+    keepalive: Optional[asyncio.Task] = None
+    stop_clicked: bool = False
+    started_at: float = field(default_factory=time.time)
+    frozen: bool = False
 
 
 @dataclass
@@ -387,9 +391,24 @@ _EDITED_MESSAGE_STOP_WAIT_SECONDS = 30
 _EDITED_MESSAGE_STOP_POLL_SECONDS = 0.1
 _EDITED_MESSAGE_THREAD_READ_LIMIT = 200
 TASK_CARD_STOP_ACTION = "hermes_task_card_stop"
+AGENT_SESSIONS_FILE = "slack_agent_sessions.json"
+_NATIVE_AGENT_STOP_KEEPALIVE_SECONDS = 60
+_NATIVE_AGENT_STOP_WAIT_SECONDS = 5
+_NATIVE_AGENT_STOP_WAIT_POLL_SECONDS = 0.1
+_SLACK_TEAM_ID = re.compile(r"T[A-Z0-9]{2,31}")
+_SLACK_CONVERSATION_ID = re.compile(r"[CDG][A-Z0-9]{2,63}")
+_SLACK_PERSON_ID = re.compile(r"[UW][A-Z0-9]{2,63}")
+_SLACK_TS = re.compile(r"[0-9]{9,11}\.[0-9]{1,9}")
 _SLACK_BUTTON_TEXT_LIMIT = 75
 _SLACK_BLOCKS_PER_MESSAGE = 50
 _SLACK_SECTION_TEXT_LIMIT = 3000
+
+
+def _turn_started_at(message_ts: Any) -> float:
+    """When the message a turn answers was sent (its Slack ts), else now."""
+    if isinstance(message_ts, str) and _SLACK_TS.fullmatch(message_ts):
+        return min(float(message_ts), time.time())
+    return time.time()
 
 
 def _ended_card_plan(title: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1742,7 +1761,8 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
             ("file_change", _noop), ("reaction_added", _reaction(False)),
             ("reaction_removed", _reaction(True)),
             ("assistant_thread_started", self._handle_assistant_thread_lifecycle_event),
-            ("assistant_thread_context_changed", self._handle_assistant_thread_lifecycle_event)):
+            ("assistant_thread_context_changed", self._handle_assistant_thread_lifecycle_event),
+            ("agent_session_stopped", self._handle_agent_session_stopped)):
             self._app.event(event_type)(_listener_for(handler))
         # Catch-all ack: unacked envelopes count as failures and past 95%/60-min Slack disables
         # Event Subscriptions (ALL inbound). Registered AFTER all named handlers (first match wins).
@@ -1933,6 +1953,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
             for token in bot_tokens:
                 await self._authenticate_workspace(token, proxy_url)
             self._register_bolt_handlers()
+            await self._clear_agent_sessions_left_processing()
             # _running=True only once the handler is alive (watchdog needs the live
             # task); on failure keep it False so ``finally`` releases the lock.
             try:
@@ -2301,6 +2322,211 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         await interrupt(session_key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
                         invalidation_reason="task_card_stop")
 
+    def _native_agent_stop(self) -> bool:
+        """``extra.native_agent_stop``: Slack's own "Stop <app>" under a thread whose card is open stops the thread's
+        turns; the session is held ``processing`` while the card is open and put back ``active`` when it ends."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return self._truthy_config(extra.get("native_agent_stop", False))
+
+    def _native_agent_stop_keepalive_seconds(self) -> float:
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        raw = extra.get("native_agent_stop_keepalive_seconds")
+        valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0
+        return float(raw) if valid else float(_NATIVE_AGENT_STOP_KEEPALIVE_SECONDS)
+
+    async def _set_agent_session_status(self, team_id: str, channel: str, thread_ts: str, status: str) -> None:
+        try:
+            client = self._get_client(channel, team_id=team_id or None)
+            await client.api_call("agents.sessions.setStatus", json={
+                "channel_id": channel, "thread_ts": thread_ts, "status": status})
+        except Exception as exc:
+            logger.info("[Slack] Agent session %s/%s not set %s: %s", channel, thread_ts, status, exc)
+
+    def _open_cards_in_thread(self, place: tuple[str, str, str], *, besides: Any = None) -> list["_NativeTaskCardStream"]:
+        return [card for card in self._native_task_card_streams.values()
+                if card is not besides and not card.stopped and (card.team_id, card.channel, card.thread_ts) == place]
+
+    def _agent_session_opened(self, key: tuple, stream: "_NativeTaskCardStream") -> None:
+        if not self._native_agent_stop() or stream.keepalive is not None:
+            return
+        self._remember_agent_session_thread((stream.team_id, stream.channel, stream.thread_ts))
+        stream.keepalive = asyncio.create_task(self._hold_agent_session(key, stream))
+
+    async def _hold_agent_session(self, key: tuple, stream: "_NativeTaskCardStream") -> None:
+        """Renew ``processing`` while the card is open, so neither Slack's stream seal nor its one-hour expiry takes
+        the Stop away; a card whose turn is gone on two looks in a row is ended here."""
+        missed = False
+        while True:
+            await asyncio.sleep(self._native_agent_stop_keepalive_seconds())
+            if stream.stopped or stream.stop_clicked:
+                return
+            if self._card_turn_running(stream) is False:
+                if missed:
+                    logger.info("[Slack] Task card %s outlived its turn; ending it", stream.stream_ts)
+                    await self._stop_native_task_card_stream(key, stream)
+                    return
+                missed = True
+                continue
+            missed = False
+            await self._set_agent_session_status(stream.team_id, stream.channel, stream.thread_ts, "processing")
+
+    def _card_turn_running(self, stream: "_NativeTaskCardStream") -> Optional[bool]:
+        runner = getattr(self, "gateway_runner", None)
+        if not stream.starter or getattr(runner, "_running_agents", None) is None:
+            return None
+        return self._running_task_card_turn(runner, stream) is not None
+
+    async def _agent_session_closed(self, stream: "_NativeTaskCardStream") -> None:
+        if stream.keepalive is None:
+            return
+        if stream.keepalive is not asyncio.current_task():
+            stream.keepalive.cancel()
+        place = (stream.team_id, stream.channel, stream.thread_ts)
+        still_open = bool(self._open_cards_in_thread(place, besides=stream)) and not stream.stop_clicked
+        await self._set_agent_session_status(*place, "processing" if still_open else "active")
+        if not still_open:
+            self._forget_agent_session_thread(place)
+
+    def _running_thread_turns(self, team_id: str, channel: str, thread_ts: str, user_id: str) -> tuple[Any, list[str]]:
+        """The clicker's source and the key of every turn running in that thread, whoever's line it is (the stop
+        command's own reach for another person's turn in the thread)."""
+        runner = getattr(self, "gateway_runner", None)
+        key_for = getattr(runner, "_session_key_for_source", None)
+        same_chat = getattr(runner, "_same_chat_runs", None)
+        siblings = getattr(runner, "_sibling_thread_run_keys", None)
+        running = getattr(runner, "_running_agents", None)
+        if not (callable(key_for) and callable(same_chat) and callable(siblings)) or running is None:
+            return None, []
+        source = self.build_source(chat_id=channel, chat_type="dm" if channel.startswith("D") else "group",
+                                   user_id=user_id, thread_id=thread_ts, scope_id=team_id or None)
+        own = key_for(source)
+        keys = [own] if own in running else []
+        keys += [key for key in siblings(source, same_chat(source, own)) if key not in keys]
+        return source, keys
+
+    async def _handle_agent_session_stopped(self, event: dict, body: Optional[dict] = None) -> None:
+        """A click on Slack's "Stop <app>": every turn running in that thread stops the way a stop command stops it;
+        with none running the session goes back to ``active``, which ends Slack's "Stopping"."""
+        if not self._native_agent_stop():
+            return
+        team_id = self._event_team_id({}, body)
+        channel, thread_ts, user_id = (event.get(name) for name in ("channel", "thread_ts", "user"))
+        shaped = (isinstance(channel, str) and _SLACK_CONVERSATION_ID.fullmatch(channel)
+                  and isinstance(thread_ts, str) and _SLACK_TS.fullmatch(thread_ts)
+                  and isinstance(user_id, str) and _SLACK_PERSON_ID.fullmatch(user_id)
+                  and (not team_id or _SLACK_TEAM_ID.fullmatch(team_id)))
+        if not shaped:
+            logger.info("[Slack] Ignoring a malformed agent_session_stopped event")
+            return
+        if self._is_ignored_channel(channel):
+            return
+        if not self._is_interactive_user_authorized(user_id, channel_id=channel, team_id=team_id):
+            logger.warning("[Slack] Unauthorized agent Stop by %s - ignoring", user_id)
+            return
+        released = asyncio.ensure_future(self._set_agent_session_status(team_id, channel, thread_ts, "active"))
+        await asyncio.sleep(0)
+        cards = self._open_cards_in_thread((team_id, channel, thread_ts))
+        for card in cards:
+            card.stop_clicked = True
+        source, keys = await self._thread_turns_once_registered(team_id, channel, thread_ts, user_id)
+        interrupt = getattr(getattr(self, "gateway_runner", None), "_interrupt_and_clear_session", None)
+        if keys and callable(interrupt):
+            from gateway.run import _INTERRUPT_REASON_STOP
+            clicked_at = event.get("event_ts")
+            clicked_at = clicked_at if isinstance(clicked_at, str) and _SLACK_TS.fullmatch(clicked_at) else "-"
+            logger.info("[Slack] Agent Stop in %s/%s by %s (clicked at %s): %d turn(s)", channel, thread_ts,
+                        user_id, clicked_at, len(keys))
+            interrupting = [asyncio.ensure_future(interrupt(key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
+                                                            invalidation_reason="agent_session_stopped"))
+                            for key in keys]
+            await asyncio.sleep(0)
+        else:
+            interrupting = []
+        freezing = [self._freeze_clicked_card(card) for card in cards] if self.native_task_card_as_message() else []
+        await asyncio.gather(*freezing, return_exceptions=True)
+        await asyncio.gather(released, *interrupting)
+
+    async def _thread_turns_once_registered(self, team_id: str, channel: str, thread_ts: str,
+                                            user_id: str) -> tuple[Any, list[str]]:
+        """A click that lands while the thread's turn is being set up (the session already ``processing``, the
+        turn not yet running) waits up to ``extra.native_agent_stop_wait_seconds`` for that turn."""
+        source, keys = self._running_thread_turns(team_id, channel, thread_ts, user_id)
+        place = self._workspace_thread_key(team_id, channel, thread_ts)
+        deadline = time.monotonic() + self._native_agent_stop_wait_seconds()
+        while not keys and place in self._processing_session_threads and time.monotonic() < deadline:
+            await asyncio.sleep(_NATIVE_AGENT_STOP_WAIT_POLL_SECONDS)
+            source, keys = self._running_thread_turns(team_id, channel, thread_ts, user_id)
+        return source, keys
+
+    def _native_agent_stop_wait_seconds(self) -> float:
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        raw = extra.get("native_agent_stop_wait_seconds")
+        valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0
+        return float(raw) if valid else float(_NATIVE_AGENT_STOP_WAIT_SECONDS)
+
+    async def _freeze_clicked_card(self, card: "_NativeTaskCardStream") -> None:
+        """The clicked card ends at once, titled as stopped with its running tasks closed, and takes nothing more
+        from its turn: the turn's own end only lets it go."""
+        title = self.native_task_card_final_title(time.time() - card.started_at, stopped=True)
+        if not title:
+            return
+        if self.native_task_card_closes_open_tasks():
+            card.last_tasks = [self._task_card_chunk({**task, "status": "error"}) if task.get("status") == "in_progress"
+                               else task for task in card.last_tasks]
+        key = next((key for key, open_card in self._native_task_card_streams.items() if open_card is card), None)
+        if key is not None:
+            await self._stop_native_task_card_stream(key, card, title, freeze=True)
+
+    def _agent_sessions_path(self) -> "_Path":
+        from hermes_constants import get_hermes_home
+        return _Path(get_hermes_home()) / AGENT_SESSIONS_FILE
+
+    def _read_agent_session_threads(self) -> list[tuple[str, str, str]]:
+        try:
+            recorded = json.loads(self._agent_sessions_path().read_text())
+        except (OSError, ValueError):
+            return []
+        threads = recorded.get("threads") if isinstance(recorded, dict) else None
+        if not isinstance(threads, list):
+            return []
+        return [tuple(place) for place in threads if isinstance(place, list) and len(place) == 3
+                and all(isinstance(part, str) for part in place)
+                and _SLACK_TEAM_ID.fullmatch(place[0]) and _SLACK_CONVERSATION_ID.fullmatch(place[1])
+                and _SLACK_TS.fullmatch(place[2])]
+
+    def _write_agent_session_threads(self, threads: list[tuple[str, str, str]]) -> None:
+        path = self._agent_sessions_path()
+        draft = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            descriptor = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, "w") as handle:
+                json.dump({"threads": [list(place) for place in sorted(set(threads))]}, handle)
+            os.replace(draft, path)
+        except OSError as exc:
+            logger.info("[Slack] Open agent sessions not recorded: %s", exc)
+
+    def _remember_agent_session_thread(self, place: tuple[str, str, str]) -> None:
+        threads = self._read_agent_session_threads()
+        if place not in threads:
+            self._write_agent_session_threads([*threads, place])
+
+    def _forget_agent_session_thread(self, place: tuple[str, str, str]) -> None:
+        threads = self._read_agent_session_threads()
+        if place in threads:
+            self._write_agent_session_threads([recorded for recorded in threads if recorded != place])
+
+    async def _clear_agent_sessions_left_processing(self) -> None:
+        """At start: a session a killed process left ``processing`` goes back to ``active``, so Slack's Stop does not
+        hang there for its hour."""
+        if not self._native_agent_stop():
+            return
+        threads = self._read_agent_session_threads()
+        open_now = [place for place in threads if self._open_cards_in_thread(place)]
+        for place in threads:
+            if place not in open_now:
+                await self._set_agent_session_status(*place, "active")
+        self._write_agent_session_threads(open_now)
+
     def native_task_card_in_reply(self) -> bool:
         """``extra.task_card_in_reply``: the reply that follows an ended card in its thread and line, within
         ``extra.task_card_in_reply_seconds``, goes out with the card's plan on top, and the card is deleted."""
@@ -2312,6 +2538,19 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         raw = extra.get("task_card_in_reply_seconds")
         valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0
         return float(raw) if valid else float(_TASK_CARD_IN_REPLY_SECONDS)
+
+    def _clicked_card_title(self, title: str) -> str:
+        """A card whose Stop was clicked ends titled as stopped, with the length its end title read: a turn can
+        finish ending before its stop is seen and arrive titled as done."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        done, stopped = (str(extra.get(name) or "") for name in ("task_card_done_title", "task_card_stopped_title"))
+        if "{duration}" not in done or not stopped or self._is_stopped_title(title):
+            return title
+        lead, tail = done.split("{duration}", 1)
+        if not (title.startswith(lead) and title.endswith(tail) and len(title) > len(lead) + len(tail)):
+            return title
+        duration = title[len(lead):len(title) - len(tail)]
+        return stopped.replace("{duration}", duration)[:_TASK_CHUNK_TEXT_LIMIT]
 
     def _is_stopped_title(self, title: str) -> bool:
         extra = self.config.extra if isinstance(self.config.extra, dict) else {}
@@ -2437,6 +2676,34 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
             "channel": stream.channel, "ts": stream.stream_ts, "chunks": [title_chunk, *stream.last_tasks]})
         await self._delete_sealed_task_card(client, stream.channel, sealed_ts)
 
+    async def _end_clicked_task_card_anew(
+        self, client, stream: "_NativeTaskCardStream", title_chunk: dict[str, Any],
+        metadata: Optional[dict[str, Any]]) -> None:
+        """Slack marks the card a Stop click ended as stopped, shown under it; the card ends as a fresh message
+        with its end title and last tasks and the marked one goes. Unable to post anew, the marked card keeps
+        the end title."""
+        clicked_ts, title = stream.stream_ts, title_chunk["title"]
+        ended = [_ended_card_plan(title, stream.last_tasks)]
+        try:
+            posted = await client.chat_postMessage(channel=stream.channel, thread_ts=stream.thread_ts, text=title,
+                                                   blocks=ended)
+            stream.stream_ts = str(posted.get("ts") or "") if hasattr(posted, "get") else ""
+            if not stream.stream_ts:
+                raise RuntimeError("Slack chat.postMessage returned no timestamp")
+        except Exception as exc:
+            logger.info("[Slack] Clicked task card %s not posted anew: %s", clicked_ts, exc)
+            stream.stream_ts = clicked_ts
+            await client.chat_update(channel=stream.channel, ts=clicked_ts, text=title, blocks=ended)
+            return
+        try:
+            await client.api_call("chat.stopStream", json={"channel": stream.channel, "ts": clicked_ts})
+        except Exception as exc:
+            logger.debug("[Slack] Clicked task card %s already ended: %s", clicked_ts, exc)
+        try:
+            await client.api_call("chat.delete", json={"channel": stream.channel, "ts": clicked_ts})
+        except Exception as exc:
+            logger.info("[Slack] Clicked task card %s not deleted: %s", clicked_ts, exc)
+
     def native_task_card_end_outlives_cancel(self) -> bool:
         """``extra.task_card_end_outlives_cancel``: a stopped turn's card finishes ending (open tasks closed, end
         title) even when the turn's cleanup cancels the card task while it ends."""
@@ -2489,9 +2756,12 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         if key is None:
             return SendResult(success=False, error="No Slack thread target")
         stream = self._native_task_card_streams.get(key)
+        if stream is not None and stream.frozen:
+            return SendResult(success=True, message_id=stream.stream_ts)
         if stream is None or stream.stopped:
             stream = _NativeTaskCardStream(team_id=key[0], channel=chat_id, thread_ts=key[2],
-                                           starter=str((metadata or {}).get("user_id") or ""))
+                                           starter=str((metadata or {}).get("user_id") or ""),
+                                           started_at=_turn_started_at((metadata or {}).get("message_id")))
             # No await between lookup and assignment, so racers share this lock.
             self._native_task_card_streams[key] = stream
             self._ended_task_cards.pop(key, None)
@@ -2501,10 +2771,14 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
             try:
                 client = self._get_client(chat_id, team_id=stream.team_id)
                 opening = not stream.stream_ts
-                if opening:
-                    await self._start_native_task_card_stream(client, stream, metadata)
                 chunks: list[dict[str, Any]] = [{"type": "plan_update", "title": str(title)[:256]}]
                 chunks.extend(self._task_card_chunk(task) for task in tasks)
+                if self.native_task_card_as_message():
+                    await self._publish_task_card_message(client, key, stream, str(title), chunks[1:])
+                    return SendResult(success=True, message_id=stream.stream_ts)
+                if opening:
+                    await self._start_native_task_card_stream(client, stream, metadata)
+                    self._agent_session_opened(key, stream)
                 stop_chunk = self._task_card_stop_chunk(stream)
                 opening_chunks = [stop_chunk] if stop_chunk else []
                 # chunks-only: Slack rejects markdown_text alongside chunks
@@ -2540,6 +2814,33 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
                 logger.error("[Slack] Native task-card progress error: %s", exc, exc_info=True)
                 return SendResult(success=False, error=str(exc), retryable=True)
 
+    def native_task_card_as_message(self) -> bool:
+        """``extra.task_card_as_message``: the card is a message posted once and edited in place, never a stream, so a
+        click on Slack's Stop finds no streaming message to mark "(stopped)" and the card ends where it stands."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return self._truthy_config(extra.get("task_card_as_message", False))
+
+    async def _publish_task_card_message(self, client, key: tuple, stream: "_NativeTaskCardStream", title: str,
+                                         tasks: list[dict[str, Any]]) -> None:
+        plan = [_ended_card_plan(title, tasks)]
+        if not stream.stream_ts:
+            posted = await client.chat_postMessage(channel=stream.channel, thread_ts=stream.thread_ts, text=title,
+                                                   blocks=plan)
+            stream.stream_ts = str(posted.get("ts") or "") if hasattr(posted, "get") else ""
+            if not stream.stream_ts:
+                raise RuntimeError("Slack chat.postMessage returned no timestamp")
+            stream.last_tasks = tasks
+            self._agent_session_opened(key, stream)
+            return
+        try:
+            await client.chat_update(channel=stream.channel, ts=stream.stream_ts, text=title, blocks=plan)
+        except Exception as exc:
+            if not _slack_error_is(exc, "ratelimited"):
+                raise
+            logger.debug("[Slack] Task card %s edit skipped (rate limited); the next edit carries it", stream.stream_ts)
+            return
+        stream.last_tasks = tasks
+
     @staticmethod
     async def _start_native_task_card_stream(
         client, stream: _NativeTaskCardStream, metadata: Optional[dict[str, Any]]
@@ -2574,11 +2875,13 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
 
     async def _stop_native_task_card_stream(
         self, key: tuple[str, str, str], stream: _NativeTaskCardStream, title: str = "",
-        metadata: Optional[dict[str, Any]] = None) -> None:
+        metadata: Optional[dict[str, Any]] = None, *, freeze: bool = False) -> None:
         async with stream.lock:
             if stream.stopped:
                 return
-            stream.stopped = True
+            stream.stopped, stream.frozen = True, freeze
+            if stream.stop_clicked and title:
+                title = self._clicked_card_title(title)
             payload: dict[str, Any] = {"channel": stream.channel, "ts": stream.stream_ts}
             if title:
                 payload["chunks"] = [{"type": "plan_update", "title": title[:_TASK_CHUNK_TEXT_LIMIT]}]
@@ -2586,7 +2889,14 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
                 if self._app and stream.stream_ts:
                     client = self._get_client(stream.channel, team_id=stream.team_id)
                     try:
-                        await client.api_call("chat.stopStream", json=payload)
+                        if self.native_task_card_as_message():
+                            if title:
+                                await client.chat_update(channel=stream.channel, ts=stream.stream_ts, text=title,
+                                                         blocks=[_ended_card_plan(title, stream.last_tasks)])
+                        elif stream.stop_clicked and title:
+                            await self._end_clicked_task_card_anew(client, stream, payload["chunks"][0], metadata)
+                        else:
+                            await client.api_call("chat.stopStream", json=payload)
                     except Exception as exc:
                         if not (title and _slack_error_is(exc, "message_not_in_streaming_state")
                                 and self.native_task_card_replaces_sealed()):
@@ -2598,8 +2908,9 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
             except Exception as exc:  # pragma: no cover - defensive logging
                 logger.debug("[Slack] Native task-card stopStream failed: %s", exc)
             finally:
-                if self._native_task_card_streams.get(key) is stream:
+                if not freeze and self._native_task_card_streams.get(key) is stream:
                     self._native_task_card_streams.pop(key, None)
+                await self._agent_session_closed(stream)
 
     async def stop_native_task_card_progress(
         self, chat_id: str, *, reply_to: Optional[str] = None,
@@ -2609,7 +2920,9 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         if key is None:
             return
         stream = self._native_task_card_streams.get(key)
-        if stream is not None:
+        if stream is not None and stream.frozen:
+            self._native_task_card_streams.pop(key, None)
+        elif stream is not None:
             await self._stop_native_task_card_stream(key, stream, title, metadata)
 
     def _suppressed_ignored(self, chat_id: str, what: str, *, level: int = logging.WARNING) -> bool:
