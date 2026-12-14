@@ -2481,6 +2481,19 @@ class SlackAdapter(BasePlatformAdapter):
         valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0
         return float(raw) if valid else float(_TASK_CARD_IN_REPLY_SECONDS)
 
+    def _clicked_card_title(self, title: str) -> str:
+        """A card whose Stop was clicked ends titled as stopped, with the length its end title read: a turn can
+        finish ending before its stop is seen and arrive titled as done."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        done, stopped = (str(extra.get(name) or "") for name in ("task_card_done_title", "task_card_stopped_title"))
+        if "{duration}" not in done or not stopped or self._is_stopped_title(title):
+            return title
+        lead, tail = done.split("{duration}", 1)
+        if not (title.startswith(lead) and title.endswith(tail) and len(title) > len(lead) + len(tail)):
+            return title
+        duration = title[len(lead):len(title) - len(tail)]
+        return stopped.replace("{duration}", duration)[:_TASK_CHUNK_TEXT_LIMIT]
+
     def _is_stopped_title(self, title: str) -> bool:
         extra = self.config.extra if isinstance(self.config.extra, dict) else {}
         lead = str(extra.get("task_card_stopped_title") or "").split("{duration}")[0]
@@ -2776,6 +2789,8 @@ class SlackAdapter(BasePlatformAdapter):
             if stream.stopped:
                 return
             stream.stopped = True
+            if stream.stop_clicked and title:
+                title = self._clicked_card_title(title)
             payload: dict[str, Any] = {"channel": stream.channel, "ts": stream.stream_ts}
             if title:
                 payload["chunks"] = [{"type": "plan_update", "title": title[:_TASK_CHUNK_TEXT_LIMIT]}]

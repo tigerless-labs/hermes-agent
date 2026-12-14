@@ -294,6 +294,30 @@ async def test_a_clicked_card_ends_as_a_fresh_message_so_slack_marks_none_stoppe
 
 
 @pytest.mark.asyncio
+async def test_a_clicked_card_whose_turn_ended_as_done_first_still_ends_titled_as_stopped():
+    slack = Slack()
+    adapter = _adapter(slack, task_card_done_title="Worked for {duration}",
+                       task_card_stopped_title="Stopped after {duration}")
+    key = _run(adapter, STARTER)
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
+    await _click(adapter, OTHER)
+    _end(adapter, key)
+    await adapter.stop_native_task_card_progress(CHANNEL, metadata=METADATA, title="Worked for 18s")
+    assert slack.of("chat.postMessage")[0]["blocks"][0]["title"] == "Stopped after 18s"
+
+
+@pytest.mark.asyncio
+async def test_a_card_nobody_clicked_keeps_its_done_title():
+    slack = Slack()
+    adapter = _adapter(slack, task_card_done_title="Worked for {duration}",
+                       task_card_stopped_title="Stopped after {duration}")
+    _run(adapter, STARTER)
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
+    await adapter.stop_native_task_card_progress(CHANNEL, metadata=METADATA, title="Worked for 18s")
+    assert slack.of("chat.stopStream")[-1]["chunks"][0]["title"] == "Worked for 18s"
+
+
+@pytest.mark.asyncio
 async def test_a_card_nobody_clicked_ends_in_place():
     slack = Slack()
     adapter = _adapter(slack)
