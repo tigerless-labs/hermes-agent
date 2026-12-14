@@ -437,6 +437,10 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.warning_notifications import diagnostic_wake_muted
 from hermes_cli.observability.shared_metrics_gateway import records_delivery, stop_reply_clock
 from gateway.session import SessionSource, build_session_key
+from gateway.final_reply_blocks import (
+    FINAL_REPLY_BLOCKS, FinalReplyContext, registered_provider as registered_final_reply_provider, reply_session,
+    valid_blocks as valid_final_reply_blocks,
+)
 from gateway.session_transcript import TranscriptReadError
 from hermes_constants import CONNECTOR_DOWNLOADS_SUBDIR, get_default_hermes_root, get_hermes_dir, get_hermes_home
 from agent.provider_media import GENERATED_SUBDIR
@@ -4509,7 +4513,7 @@ class BasePlatformAdapter(ABC):
 
     async def send_final_ledgered(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any], *,
-        reply_to: Optional[str], is_ephemeral_response: bool = False,
+        reply_to: Optional[str], is_ephemeral_response: bool = False, reply_session_id: Optional[str] = None,
     ) -> "tuple[SendResult, BasePlatformAdapter]":
         """The delivery-ledger bracket every final text goes through, on the CURRENT transport
         (a reconnect may have replaced this adapter): record the obligation before the send,
@@ -4517,8 +4521,10 @@ class BasePlatformAdapter(ABC):
         transport) leaves a ledger row the boot sweep / runtime redelivery can act on. ``event``
         supplies the source and the ledger identity (``ledger_message_id`` or ``message_id``).
         Returns the result with the adapter that sent it: that adapter owns ``result.message_id``
-        (an ephemeral delete must go to the same transport)."""
+        (an ephemeral delete must go to the same transport). ``reply_session_id`` marks an agent turn's
+        reply: the sending adapter may add a plugin's final-reply blocks to its metadata."""
         delivery_adapter = self._final_delivery_adapter(event.source)
+        metadata = await delivery_adapter._final_reply_metadata(event.source, session_key, reply_session_id, metadata)
         logger.info("[%s] Sending response (%d chars) to %s", delivery_adapter.name,
                     len(text_content), event.source.chat_id)
         obligation_id = await self._record_delivery_obligation(
@@ -4541,11 +4547,13 @@ class BasePlatformAdapter(ABC):
 
     async def _send_final_text(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any],
-        is_ephemeral_response: bool, ephemeral_ttl: int, record_delivery: Callable) -> None:
+        is_ephemeral_response: bool, ephemeral_ttl: int, record_delivery: Callable,
+        reply_session_id: Optional[str] = None) -> None:
         """Normal-lane final: the ledger bracket plus the message-id owner's ephemeral delete."""
         result, delivery_adapter = await self.send_final_ledgered(
             event, session_key, text_content, metadata,
-            reply_to=_reply_anchor_for_event(event), is_ephemeral_response=is_ephemeral_response)
+            reply_to=_reply_anchor_for_event(event), is_ephemeral_response=is_ephemeral_response,
+            reply_session_id=reply_session_id)
         record_delivery(result)
         if ephemeral_ttl and ephemeral_ttl > 0 and result.success and result.message_id:
             delivery_adapter._schedule_ephemeral_delete(event.source.chat_id, result.message_id, ephemeral_ttl)
@@ -4620,6 +4628,39 @@ class BasePlatformAdapter(ABC):
     def _turn_send_metadata(self, event: MessageEvent, metadata: Optional[dict]) -> Optional[dict]:
         """Send metadata for this turn's own replies; a platform may add per-turn keys (the base adds none)."""
         return metadata
+
+    def _final_reply_blocks_on(self) -> bool:
+        """Whether this platform appends a plugin's final-reply blocks (the base never does)."""
+        return False
+
+    _FINAL_REPLY_BLOCKS_SECONDS = 2.0
+
+    def _final_reply_blocks_seconds(self) -> float:
+        raw = (self.config.extra or {}).get("final_reply_blocks_seconds")
+        valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and 0 < raw <= 30
+        return float(raw) if valid else self._FINAL_REPLY_BLOCKS_SECONDS
+
+    async def _final_reply_metadata(
+        self, source: SessionSource, session_key: str, reply_session_id: Optional[str],
+        metadata: Optional[dict[str, Any]],
+    ) -> Optional[dict[str, Any]]:
+        """``metadata`` plus the registered provider's blocks for an agent turn's final reply; unchanged
+        when this platform does not append them, the reply is not an agent turn's, no provider is
+        registered, or the provider fails, answers late or answers nothing usable."""
+        provider = registered_final_reply_provider()
+        if not (reply_session_id and provider is not None and self._final_reply_blocks_on()):
+            return metadata
+        context = FinalReplyContext(
+            platform=_platform_name(source.platform), scope_id=str(source.scope_id or ""),
+            chat_id=str(source.chat_id or ""), thread_id=str(source.thread_id or ""),
+            user_id=str(source.user_id or ""), session_id=str(reply_session_id), session_key=str(session_key or ""))
+        try:
+            blocks = valid_final_reply_blocks(await asyncio.wait_for(
+                asyncio.to_thread(provider.blocks, context), timeout=self._final_reply_blocks_seconds()))
+        except Exception as exc:
+            logger.info("[%s] Final-reply blocks unavailable; the reply goes out without them: %s", self.name, exc)
+            return metadata
+        return {**(metadata or {}), FINAL_REPLY_BLOCKS: blocks} if blocks else metadata
 
     def _start_typing_refresh(self, event: MessageEvent, interrupt_event: asyncio.Event,
                               metadata: Optional[dict]) -> Optional[asyncio.Task]:
@@ -4749,6 +4790,7 @@ class BasePlatformAdapter(ABC):
                 if diagnostic_wake_muted(event):
                     response = None
             is_ephemeral_response = isinstance(response, EphemeralReply)
+            _reply_session_id = reply_session(response)
             # Unwrap EphemeralReply for downstream text processing; TTL applies after send.
             response, _ephemeral_ttl = self._unwrap_ephemeral(response)
             # None/empty is normal (streamed/queued). Suppress a stale response after an interrupt.
@@ -4798,7 +4840,8 @@ class BasePlatformAdapter(ABC):
                         extracted, _final_thread_metadata, is_ephemeral_response)
                     await self._send_final_text(
                         event, session_key, text_content, _final_text_metadata,
-                        is_ephemeral_response, _ephemeral_ttl, _record_delivery)
+                        is_ephemeral_response, _ephemeral_ttl, _record_delivery,
+                        reply_session_id=_reply_session_id)
                 await self._deliver_attachments(
                     event, extracted, _final_thread_metadata,
                     anything_sent=delivery_attempted or _tts_caption_delivered,
