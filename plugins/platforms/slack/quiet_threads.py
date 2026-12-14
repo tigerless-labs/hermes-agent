@@ -56,6 +56,10 @@ class QuietThreadsMixin:
         self._quiet_ready()
         return self._workspace_message_marker(team_id, ts) in self._quiet_releasing
 
+    def _quiet_unaddressed(self, team_id: str, ts: str, reply_expected: Any) -> Optional[bool]:
+        """True for a held reply admitted as its sender's judging turn (``SessionSource.unaddressed``), else None."""
+        return True if reply_expected is False and self._quiet_released(team_id, ts) else None
+
     async def _quiet_hold_taken(
             self, event: dict, payload: Optional[dict], *, team_id: str, channel_id: str, thread_ts: str,
             user_id: str, ts: str, is_dm: bool, in_shared_thread: bool, addressed: bool, routing_text: str,
@@ -64,7 +68,6 @@ class QuietThreadsMixin:
         self._quiet_ready()
         marker = self._workspace_message_marker(team_id, ts)
         if marker in self._quiet_releasing:
-            self._quiet_releasing.discard(marker)
             return False
         if not (self._quiet_seconds() and in_shared_thread and user_id and ts and thread_ts):
             return False

@@ -229,3 +229,27 @@ def test_a_line_reads_past_its_owners_earlier_waiting_messages(adapter):
     messages = [ROOT, *({"ts": ts, "user": user} for ts, user in zip(later, [BOB, ALICE, BOB, ALICE]))]
     assert _line_seen_through(messages, ALICE, later[3], THREAD) == later[1]
     assert _line_seen_through(messages, ALICE, later[3], THREAD, unread={later[1]}) == THREAD
+
+
+@pytest.mark.asyncio
+async def test_a_judging_turn_is_marked_as_one_nobody_addressed(armed):
+    await armed._handle_slack_message(_message("one", "2.1"))
+    await _quiet()
+    (turn,) = _handed(armed)
+    assert turn.source.unaddressed is True and "unaddressed" not in turn.source.to_dict()
+
+
+@pytest.mark.asyncio
+async def test_redteam_a_mention_while_waiting_is_not_marked_unaddressed(armed):
+    await armed._handle_slack_message(_message("one", "2.1"))
+    await armed._handle_slack_message(_message(f"<@{BOT_USER_ID}> so?", "2.2"))
+    await _quiet()
+    (turn,) = _handed(armed)
+    assert turn.reply_expected is True and turn.source.unaddressed is None
+
+
+@pytest.mark.asyncio
+async def test_off_marks_nothing(armed):
+    armed.config.extra.pop("thread_quiet_seconds")
+    await armed._handle_slack_message(_message("one", "2.1"))
+    assert _handed(armed)[0].source.unaddressed is None
