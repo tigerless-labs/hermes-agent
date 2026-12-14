@@ -545,3 +545,54 @@ async def test_a_click_on_a_thread_with_nothing_starting_waits_for_nothing():
     adapter = _adapter(slack, native_agent_stop_wait_seconds=30)
     await asyncio.wait_for(_click(adapter, OTHER), timeout=1)
     assert adapter.gateway_runner.interrupted() == [] and slack.statuses() == ["active"]
+
+
+@pytest.mark.asyncio
+async def test_a_frozen_card_takes_no_more_from_its_turn_and_the_next_turn_opens_a_new_one():
+    slack = Slack()
+    adapter = _adapter(slack, **MESSAGE_CARD)
+    key = _run(adapter, STARTER)
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
+    await _click(adapter, OTHER)
+    edits = len(slack.of("chat.update"))
+    closed = await adapter.send_native_task_card_progress(CHANNEL, [dict(RUNNING[0], status="error")], metadata=METADATA)
+    assert closed.success and len(slack.of("chat.postMessage")) == 1 and len(slack.of("chat.update")) == edits
+    await adapter.stop_native_task_card_progress(CHANNEL, metadata=METADATA, title="Stopped after 4s")
+    _end(adapter, key)
+    _run(adapter, STARTER)
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
+    assert len(slack.of("chat.postMessage")) == 2
+
+
+@pytest.mark.asyncio
+async def test_progress_arriving_while_the_clicked_card_is_being_frozen_opens_no_second_card():
+    slack = Slack()
+    adapter = _adapter(slack, **MESSAGE_CARD)
+    _run(adapter, STARTER)
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
+    client = adapter._get_client()
+    gate = asyncio.Event()
+
+    async def slow_update(**kwargs):
+        await gate.wait()
+        return await slack.chat_update(**kwargs)
+
+    client.chat_update.side_effect = slow_update
+    clicking = asyncio.ensure_future(_click(adapter, OTHER))
+    await _ticks()
+    await adapter.send_native_task_card_progress(CHANNEL, [dict(RUNNING[0], status="error")], metadata=METADATA)
+    gate.set()
+    await clicking
+    assert len(slack.of("chat.postMessage")) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_frozen_card_counts_from_the_message_its_turn_answers():
+    import time as _time
+    slack = Slack()
+    adapter = _adapter(slack, **MESSAGE_CARD)
+    _run(adapter, STARTER)
+    sent = f"{_time.time() - 42:.6f}"
+    await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata={**METADATA, "message_id": sent})
+    await _click(adapter, OTHER)
+    assert slack.of("chat.update")[-1]["blocks"][0]["title"] in ("Stopped after 42s", "Stopped after 43s")
