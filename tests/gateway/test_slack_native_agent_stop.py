@@ -50,7 +50,9 @@ class Slack:
 
     async def chat_postMessage(self, **kwargs):
         self.calls.append(("chat.postMessage", dict(kwargs)))
-        return {"ok": True}
+        if "chat.postMessage" in self.failing:
+            raise RuntimeError("chat.postMessage refused")
+        return {"ok": True, "ts": f"posted-{len(self.of('chat.postMessage'))}"}
 
     def statuses(self, thread=THREAD):
         return [payload["status"] for name, payload in self.calls
@@ -279,10 +281,12 @@ async def test_a_clicked_card_ends_as_a_fresh_message_so_slack_marks_none_stoppe
     await _click(adapter, OTHER)
     _end(adapter, key)
     await adapter.stop_native_task_card_progress(CHANNEL, metadata=METADATA, title="Stopped after 4s")
-    clicked, fresh = slack.of("chat.startStream"), slack.of("chat.stopStream")[-1]
-    assert len(clicked) == 2
-    assert fresh["ts"] == "card-2" and fresh["chunks"][0] == {"type": "plan_update", "title": "Stopped after 4s"}
-    assert [task["id"] for task in fresh["chunks"][1:]] == [task["id"] for task in RUNNING]
+    fresh = slack.of("chat.postMessage")
+    assert len(fresh) == 1 and fresh[0]["thread_ts"] == THREAD
+    plan = fresh[0]["blocks"][0]
+    assert plan["title"] == "Stopped after 4s"
+    assert [task["task_id"] for task in plan["tasks"]] == [task["id"] for task in RUNNING]
+    assert len(slack.of("chat.startStream")) == 1
     assert slack.of("chat.delete") == [{"channel": CHANNEL, "ts": "card-1"}]
     assert slack.statuses()[-1] == "active"
 
@@ -306,7 +310,7 @@ async def test_a_clicked_card_that_cannot_be_posted_anew_stays_and_carries_the_e
     await adapter.send_native_task_card_progress(CHANNEL, RUNNING, metadata=METADATA)
     await _click(adapter, OTHER)
     _end(adapter, key)
-    slack.failing.add("chat.startStream")
+    slack.failing.add("chat.postMessage")
     await adapter.stop_native_task_card_progress(CHANNEL, metadata=METADATA, title="Stopped after 4s")
     assert not slack.of("chat.delete")
     assert [update["ts"] for update in slack.of("chat.update")] == ["card-1"]

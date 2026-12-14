@@ -2611,21 +2611,18 @@ class SlackAdapter(BasePlatformAdapter):
         """Slack marks the card a Stop click ended as stopped, shown under it; the card ends as a fresh message
         with its end title and last tasks and the marked one goes. Unable to post anew, the marked card keeps
         the end title."""
-        clicked_ts = stream.stream_ts
+        clicked_ts, title = stream.stream_ts, title_chunk["title"]
+        ended = [_ended_card_plan(title, stream.last_tasks)]
         try:
-            await client.api_call("chat.stopStream", json={"channel": stream.channel, "ts": clicked_ts})
-        except Exception as exc:
-            logger.debug("[Slack] Clicked task card %s already ended: %s", clicked_ts, exc)
-        stream.stream_ts = ""
-        try:
-            await self._start_native_task_card_stream(client, stream, metadata)
-            await client.api_call("chat.stopStream", json={
-                "channel": stream.channel, "ts": stream.stream_ts, "chunks": [title_chunk, *stream.last_tasks]})
+            posted = await client.chat_postMessage(channel=stream.channel, thread_ts=stream.thread_ts, text=title,
+                                                   blocks=ended)
+            stream.stream_ts = str(posted.get("ts") or "") if hasattr(posted, "get") else ""
+            if not stream.stream_ts:
+                raise RuntimeError("Slack chat.postMessage returned no timestamp")
         except Exception as exc:
             logger.info("[Slack] Clicked task card %s not posted anew: %s", clicked_ts, exc)
             stream.stream_ts = clicked_ts
-            await client.chat_update(channel=stream.channel, ts=clicked_ts, text=title_chunk["title"],
-                                     blocks=[_ended_card_plan(title_chunk["title"], stream.last_tasks)])
+            await client.chat_update(channel=stream.channel, ts=clicked_ts, text=title, blocks=ended)
             return
         try:
             await client.api_call("chat.delete", json={"channel": stream.channel, "ts": clicked_ts})
