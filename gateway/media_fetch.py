@@ -83,16 +83,19 @@ def _active_remote_env():
 
 def _own_session_sandbox():
     """The delivering session's own per-session sandbox, or None. Strict delivery trusts no other: not
-    a shared container, not another session's, and not one named by a session id from ``os.environ``."""
+    a shared container, not another session's, and not one named by a session id from ``os.environ``.
+    A session the host pointed at a sandbox (terminal.docker_shared_sandbox) owns that one."""
     from gateway.session_context import delivering_session_id
-    from tools.terminal_tool import _active_environments, _env_lock, _qualify_task_key
+    from tools.terminal_tool import _active_environments, _env_lock, _qualify_task_key, _resolve_container_alias
     session_id = delivering_session_id()
     if not session_id:
         return None
-    # The session's own key only: the container-key resolver falls back to shared keys ("default",
-    # profile:<name>) when per-session isolation is not in effect, and those are never this session's.
+    # The session's own key, or the one the host pointed it at: the container-key resolver falls back to
+    # shared keys ("default", profile:<name>) when per-session isolation is not in effect, and those are
+    # never this session's.
+    key = _resolve_container_alias(session_id)
     with _env_lock:
-        env = _active_environments.get(_qualify_task_key(session_id)) or _active_environments.get(session_id)
+        env = _active_environments.get(_qualify_task_key(key)) or _active_environments.get(key)
     return env if getattr(env, "_session_scoped", False) else None
 
 
