@@ -15,6 +15,8 @@ import json
 import logging
 from typing import Any, Optional
 
+from agent.external_results import plugin_marked
+
 logger = logging.getLogger(__name__)
 
 MIN_ESTIMATED_GROWTH = 2_000
@@ -100,7 +102,8 @@ def _spill(message: dict, content: str) -> Optional[str]:
     if storage._outside_any_chat():
         return None
     call_id = message.get("tool_call_id") or "compacted_" + hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()[:12]
-    host_path = storage._write_to_spillover(storage._pageable_text(content), storage._safe_result_filename(call_id))
+    marked = plugin_marked(message.get("tool_name") or "", content)
+    host_path = storage._write_to_spillover(storage._pageable_text(marked[1] if marked else content), storage._safe_result_filename(call_id))
     return storage._path_for_the_coming_sandbox(host_path) if host_path else None
 
 
