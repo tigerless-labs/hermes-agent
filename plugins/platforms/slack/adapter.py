@@ -80,6 +80,10 @@ try:
     from . import history_socket
 except ImportError:  # pragma: no cover - plugin loaded outside package context
     import history_socket  # type: ignore
+try:
+    from .quiet_threads import QuietThreadsMixin
+except ImportError:  # pragma: no cover - plugin loaded outside package context
+    from quiet_threads import QuietThreadsMixin  # type: ignore
 
 
 logger = logging.getLogger(__name__)
@@ -366,6 +370,10 @@ class _NativeTaskCardStream:
     last_tasks: list[dict[str, Any]] = field(default_factory=list)
     starter: str = ""
     stop_button: bool = False
+    keepalive: Optional[asyncio.Task] = None
+    stop_clicked: bool = False
+    started_at: float = field(default_factory=time.time)
+    frozen: bool = False
 
 
 @dataclass
@@ -379,10 +387,28 @@ class _EndedTaskCard:
 
 _TASK_CARD_IN_REPLY_SECONDS = 60
 _EDITED_MESSAGE_STEER_SECONDS = 3600
+_EDITED_MESSAGE_STOP_WAIT_SECONDS = 30
+_EDITED_MESSAGE_STOP_POLL_SECONDS = 0.1
+_EDITED_MESSAGE_THREAD_READ_LIMIT = 200
 TASK_CARD_STOP_ACTION = "hermes_task_card_stop"
+AGENT_SESSIONS_FILE = "slack_agent_sessions.json"
+_NATIVE_AGENT_STOP_KEEPALIVE_SECONDS = 60
+_NATIVE_AGENT_STOP_WAIT_SECONDS = 5
+_NATIVE_AGENT_STOP_WAIT_POLL_SECONDS = 0.1
+_SLACK_TEAM_ID = re.compile(r"T[A-Z0-9]{2,31}")
+_SLACK_CONVERSATION_ID = re.compile(r"[CDG][A-Z0-9]{2,63}")
+_SLACK_PERSON_ID = re.compile(r"[UW][A-Z0-9]{2,63}")
+_SLACK_TS = re.compile(r"[0-9]{9,11}\.[0-9]{1,9}")
 _SLACK_BUTTON_TEXT_LIMIT = 75
 _SLACK_BLOCKS_PER_MESSAGE = 50
 _SLACK_SECTION_TEXT_LIMIT = 3000
+
+
+def _turn_started_at(message_ts: Any) -> float:
+    """When the message a turn answers was sent (its Slack ts), else now."""
+    if isinstance(message_ts, str) and _SLACK_TS.fullmatch(message_ts):
+        return min(float(message_ts), time.time())
+    return time.time()
 
 
 def _ended_card_plan(title: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1088,7 +1114,7 @@ _SHARE_POLL_ATTEMPTS = 10
 _SHARE_POLL_SECONDS = 0.5
 
 
-class SlackAdapter(BasePlatformAdapter):
+class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
     """Slack bot adapter (Socket Mode).
     Needs SLACK_BOT_TOKEN (xoxb-, API calls) and SLACK_APP_TOKEN (xapp-, Socket Mode). DMs +
     mention-gated channels, threads, attachments, slash commands, status text."""
@@ -1188,6 +1214,7 @@ class SlackAdapter(BasePlatformAdapter):
         # long retry loops used to spam threads with dozens of out-of-order status messages.
         self._status_message_ids: dict[tuple[str, str, str], str] = {}
         self._thread_context_cache: dict[str, _ThreadContextCache] = {}
+        self._line_read_through: dict[str, str] = {}
         # (team_id, channel_id, thread_ts) → Slack ids that spoke in or were @mentioned in the thread
         # (``thread_reply_judgement``); seeded once from its history, then kept from each message.
         self._thread_people: dict[tuple[str, str, str], set] = {}
@@ -1200,6 +1227,7 @@ class SlackAdapter(BasePlatformAdapter):
         self._reacting_message_ids: set = set()
         # cue_writes_in_background (fork, Lara): an in-flight 👀 per message marker, awaited before its swap.
         self._eyes_in_flight: dict = {}
+        self._init_quiet_threads()
         # Active Assistant statuses by (team_id, channel_id, thread_ts) so cleanup
         # can't clear an overlapping Slack Connect workspace; evicted oldest-thread-first.
         self._active_status_threads: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -1734,7 +1762,8 @@ class SlackAdapter(BasePlatformAdapter):
             ("file_change", _noop), ("reaction_added", _reaction(False)),
             ("reaction_removed", _reaction(True)),
             ("assistant_thread_started", self._handle_assistant_thread_lifecycle_event),
-            ("assistant_thread_context_changed", self._handle_assistant_thread_lifecycle_event)):
+            ("assistant_thread_context_changed", self._handle_assistant_thread_lifecycle_event),
+            ("agent_session_stopped", self._handle_agent_session_stopped)):
             self._app.event(event_type)(_listener_for(handler))
         # Catch-all ack: unacked envelopes count as failures and past 95%/60-min Slack disables
         # Event Subscriptions (ALL inbound). Registered AFTER all named handlers (first match wins).
@@ -1925,6 +1954,7 @@ class SlackAdapter(BasePlatformAdapter):
             for token in bot_tokens:
                 await self._authenticate_workspace(token, proxy_url)
             self._register_bolt_handlers()
+            await self._clear_agent_sessions_left_processing()
             # _running=True only once the handler is alive (watchdog needs the live
             # task); on failure keep it False so ``finally`` releases the lock.
             try:
@@ -2032,6 +2062,7 @@ class SlackAdapter(BasePlatformAdapter):
     async def disconnect(self) -> None:
         """Disconnect from Slack."""
         self._running = False
+        await self._drop_quiet_holds()
         # Seal dangling native streams so no live-typing indicator survives a restart.
         for key, stream in list(self._active_streams.items()):
             await self._seal_stream(key, stream)
@@ -2292,6 +2323,211 @@ class SlackAdapter(BasePlatformAdapter):
         await interrupt(session_key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
                         invalidation_reason="task_card_stop")
 
+    def _native_agent_stop(self) -> bool:
+        """``extra.native_agent_stop``: Slack's own "Stop <app>" under a thread whose card is open stops the thread's
+        turns; the session is held ``processing`` while the card is open and put back ``active`` when it ends."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return self._truthy_config(extra.get("native_agent_stop", False))
+
+    def _native_agent_stop_keepalive_seconds(self) -> float:
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        raw = extra.get("native_agent_stop_keepalive_seconds")
+        valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0
+        return float(raw) if valid else float(_NATIVE_AGENT_STOP_KEEPALIVE_SECONDS)
+
+    async def _set_agent_session_status(self, team_id: str, channel: str, thread_ts: str, status: str) -> None:
+        try:
+            client = self._get_client(channel, team_id=team_id or None)
+            await client.api_call("agents.sessions.setStatus", json={
+                "channel_id": channel, "thread_ts": thread_ts, "status": status})
+        except Exception as exc:
+            logger.info("[Slack] Agent session %s/%s not set %s: %s", channel, thread_ts, status, exc)
+
+    def _open_cards_in_thread(self, place: tuple[str, str, str], *, besides: Any = None) -> list["_NativeTaskCardStream"]:
+        return [card for card in self._native_task_card_streams.values()
+                if card is not besides and not card.stopped and (card.team_id, card.channel, card.thread_ts) == place]
+
+    def _agent_session_opened(self, key: tuple, stream: "_NativeTaskCardStream") -> None:
+        if not self._native_agent_stop() or stream.keepalive is not None:
+            return
+        self._remember_agent_session_thread((stream.team_id, stream.channel, stream.thread_ts))
+        stream.keepalive = asyncio.create_task(self._hold_agent_session(key, stream))
+
+    async def _hold_agent_session(self, key: tuple, stream: "_NativeTaskCardStream") -> None:
+        """Renew ``processing`` while the card is open, so neither Slack's stream seal nor its one-hour expiry takes
+        the Stop away; a card whose turn is gone on two looks in a row is ended here."""
+        missed = False
+        while True:
+            await asyncio.sleep(self._native_agent_stop_keepalive_seconds())
+            if stream.stopped or stream.stop_clicked:
+                return
+            if self._card_turn_running(stream) is False:
+                if missed:
+                    logger.info("[Slack] Task card %s outlived its turn; ending it", stream.stream_ts)
+                    await self._stop_native_task_card_stream(key, stream)
+                    return
+                missed = True
+                continue
+            missed = False
+            await self._set_agent_session_status(stream.team_id, stream.channel, stream.thread_ts, "processing")
+
+    def _card_turn_running(self, stream: "_NativeTaskCardStream") -> Optional[bool]:
+        runner = getattr(self, "gateway_runner", None)
+        if not stream.starter or getattr(runner, "_running_agents", None) is None:
+            return None
+        return self._running_task_card_turn(runner, stream) is not None
+
+    async def _agent_session_closed(self, stream: "_NativeTaskCardStream") -> None:
+        if stream.keepalive is None:
+            return
+        if stream.keepalive is not asyncio.current_task():
+            stream.keepalive.cancel()
+        place = (stream.team_id, stream.channel, stream.thread_ts)
+        still_open = bool(self._open_cards_in_thread(place, besides=stream)) and not stream.stop_clicked
+        await self._set_agent_session_status(*place, "processing" if still_open else "active")
+        if not still_open:
+            self._forget_agent_session_thread(place)
+
+    def _running_thread_turns(self, team_id: str, channel: str, thread_ts: str, user_id: str) -> tuple[Any, list[str]]:
+        """The clicker's source and the key of every turn running in that thread, whoever's line it is (the stop
+        command's own reach for another person's turn in the thread)."""
+        runner = getattr(self, "gateway_runner", None)
+        key_for = getattr(runner, "_session_key_for_source", None)
+        same_chat = getattr(runner, "_same_chat_runs", None)
+        siblings = getattr(runner, "_sibling_thread_run_keys", None)
+        running = getattr(runner, "_running_agents", None)
+        if not (callable(key_for) and callable(same_chat) and callable(siblings)) or running is None:
+            return None, []
+        source = self.build_source(chat_id=channel, chat_type="dm" if channel.startswith("D") else "group",
+                                   user_id=user_id, thread_id=thread_ts, scope_id=team_id or None)
+        own = key_for(source)
+        keys = [own] if own in running else []
+        keys += [key for key in siblings(source, same_chat(source, own)) if key not in keys]
+        return source, keys
+
+    async def _handle_agent_session_stopped(self, event: dict, body: Optional[dict] = None) -> None:
+        """A click on Slack's "Stop <app>": every turn running in that thread stops the way a stop command stops it;
+        with none running the session goes back to ``active``, which ends Slack's "Stopping"."""
+        if not self._native_agent_stop():
+            return
+        team_id = self._event_team_id({}, body)
+        channel, thread_ts, user_id = (event.get(name) for name in ("channel", "thread_ts", "user"))
+        shaped = (isinstance(channel, str) and _SLACK_CONVERSATION_ID.fullmatch(channel)
+                  and isinstance(thread_ts, str) and _SLACK_TS.fullmatch(thread_ts)
+                  and isinstance(user_id, str) and _SLACK_PERSON_ID.fullmatch(user_id)
+                  and (not team_id or _SLACK_TEAM_ID.fullmatch(team_id)))
+        if not shaped:
+            logger.info("[Slack] Ignoring a malformed agent_session_stopped event")
+            return
+        if self._is_ignored_channel(channel):
+            return
+        if not self._is_interactive_user_authorized(user_id, channel_id=channel, team_id=team_id):
+            logger.warning("[Slack] Unauthorized agent Stop by %s - ignoring", user_id)
+            return
+        released = asyncio.ensure_future(self._set_agent_session_status(team_id, channel, thread_ts, "active"))
+        await asyncio.sleep(0)
+        cards = self._open_cards_in_thread((team_id, channel, thread_ts))
+        for card in cards:
+            card.stop_clicked = True
+        source, keys = await self._thread_turns_once_registered(team_id, channel, thread_ts, user_id)
+        interrupt = getattr(getattr(self, "gateway_runner", None), "_interrupt_and_clear_session", None)
+        if keys and callable(interrupt):
+            from gateway.run import _INTERRUPT_REASON_STOP
+            clicked_at = event.get("event_ts")
+            clicked_at = clicked_at if isinstance(clicked_at, str) and _SLACK_TS.fullmatch(clicked_at) else "-"
+            logger.info("[Slack] Agent Stop in %s/%s by %s (clicked at %s): %d turn(s)", channel, thread_ts,
+                        user_id, clicked_at, len(keys))
+            interrupting = [asyncio.ensure_future(interrupt(key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
+                                                            invalidation_reason="agent_session_stopped"))
+                            for key in keys]
+            await asyncio.sleep(0)
+        else:
+            interrupting = []
+        freezing = [self._freeze_clicked_card(card) for card in cards] if self.native_task_card_as_message() else []
+        await asyncio.gather(*freezing, return_exceptions=True)
+        await asyncio.gather(released, *interrupting)
+
+    async def _thread_turns_once_registered(self, team_id: str, channel: str, thread_ts: str,
+                                            user_id: str) -> tuple[Any, list[str]]:
+        """A click that lands while the thread's turn is being set up (the session already ``processing``, the
+        turn not yet running) waits up to ``extra.native_agent_stop_wait_seconds`` for that turn."""
+        source, keys = self._running_thread_turns(team_id, channel, thread_ts, user_id)
+        place = self._workspace_thread_key(team_id, channel, thread_ts)
+        deadline = time.monotonic() + self._native_agent_stop_wait_seconds()
+        while not keys and place in self._processing_session_threads and time.monotonic() < deadline:
+            await asyncio.sleep(_NATIVE_AGENT_STOP_WAIT_POLL_SECONDS)
+            source, keys = self._running_thread_turns(team_id, channel, thread_ts, user_id)
+        return source, keys
+
+    def _native_agent_stop_wait_seconds(self) -> float:
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        raw = extra.get("native_agent_stop_wait_seconds")
+        valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0
+        return float(raw) if valid else float(_NATIVE_AGENT_STOP_WAIT_SECONDS)
+
+    async def _freeze_clicked_card(self, card: "_NativeTaskCardStream") -> None:
+        """The clicked card ends at once, titled as stopped with its running tasks closed, and takes nothing more
+        from its turn: the turn's own end only lets it go."""
+        title = self.native_task_card_final_title(time.time() - card.started_at, stopped=True)
+        if not title:
+            return
+        if self.native_task_card_closes_open_tasks():
+            card.last_tasks = [self._task_card_chunk({**task, "status": "error"}) if task.get("status") == "in_progress"
+                               else task for task in card.last_tasks]
+        key = next((key for key, open_card in self._native_task_card_streams.items() if open_card is card), None)
+        if key is not None:
+            await self._stop_native_task_card_stream(key, card, title, freeze=True)
+
+    def _agent_sessions_path(self) -> "_Path":
+        from hermes_constants import get_hermes_home
+        return _Path(get_hermes_home()) / AGENT_SESSIONS_FILE
+
+    def _read_agent_session_threads(self) -> list[tuple[str, str, str]]:
+        try:
+            recorded = json.loads(self._agent_sessions_path().read_text())
+        except (OSError, ValueError):
+            return []
+        threads = recorded.get("threads") if isinstance(recorded, dict) else None
+        if not isinstance(threads, list):
+            return []
+        return [tuple(place) for place in threads if isinstance(place, list) and len(place) == 3
+                and all(isinstance(part, str) for part in place)
+                and _SLACK_TEAM_ID.fullmatch(place[0]) and _SLACK_CONVERSATION_ID.fullmatch(place[1])
+                and _SLACK_TS.fullmatch(place[2])]
+
+    def _write_agent_session_threads(self, threads: list[tuple[str, str, str]]) -> None:
+        path = self._agent_sessions_path()
+        draft = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            descriptor = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, "w") as handle:
+                json.dump({"threads": [list(place) for place in sorted(set(threads))]}, handle)
+            os.replace(draft, path)
+        except OSError as exc:
+            logger.info("[Slack] Open agent sessions not recorded: %s", exc)
+
+    def _remember_agent_session_thread(self, place: tuple[str, str, str]) -> None:
+        threads = self._read_agent_session_threads()
+        if place not in threads:
+            self._write_agent_session_threads([*threads, place])
+
+    def _forget_agent_session_thread(self, place: tuple[str, str, str]) -> None:
+        threads = self._read_agent_session_threads()
+        if place in threads:
+            self._write_agent_session_threads([recorded for recorded in threads if recorded != place])
+
+    async def _clear_agent_sessions_left_processing(self) -> None:
+        """At start: a session a killed process left ``processing`` goes back to ``active``, so Slack's Stop does not
+        hang there for its hour."""
+        if not self._native_agent_stop():
+            return
+        threads = self._read_agent_session_threads()
+        open_now = [place for place in threads if self._open_cards_in_thread(place)]
+        for place in threads:
+            if place not in open_now:
+                await self._set_agent_session_status(*place, "active")
+        self._write_agent_session_threads(open_now)
+
     def native_task_card_in_reply(self) -> bool:
         """``extra.task_card_in_reply``: the reply that follows an ended card in its thread and line, within
         ``extra.task_card_in_reply_seconds``, goes out with the card's plan on top, and the card is deleted."""
@@ -2303,6 +2539,19 @@ class SlackAdapter(BasePlatformAdapter):
         raw = extra.get("task_card_in_reply_seconds")
         valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0
         return float(raw) if valid else float(_TASK_CARD_IN_REPLY_SECONDS)
+
+    def _clicked_card_title(self, title: str) -> str:
+        """A card whose Stop was clicked ends titled as stopped, with the length its end title read: a turn can
+        finish ending before its stop is seen and arrive titled as done."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        done, stopped = (str(extra.get(name) or "") for name in ("task_card_done_title", "task_card_stopped_title"))
+        if "{duration}" not in done or not stopped or self._is_stopped_title(title):
+            return title
+        lead, tail = done.split("{duration}", 1)
+        if not (title.startswith(lead) and title.endswith(tail) and len(title) > len(lead) + len(tail)):
+            return title
+        duration = title[len(lead):len(title) - len(tail)]
+        return stopped.replace("{duration}", duration)[:_TASK_CHUNK_TEXT_LIMIT]
 
     def _is_stopped_title(self, title: str) -> bool:
         extra = self.config.extra if isinstance(self.config.extra, dict) else {}
@@ -2428,6 +2677,34 @@ class SlackAdapter(BasePlatformAdapter):
             "channel": stream.channel, "ts": stream.stream_ts, "chunks": [title_chunk, *stream.last_tasks]})
         await self._delete_sealed_task_card(client, stream.channel, sealed_ts)
 
+    async def _end_clicked_task_card_anew(
+        self, client, stream: "_NativeTaskCardStream", title_chunk: dict[str, Any],
+        metadata: Optional[dict[str, Any]]) -> None:
+        """Slack marks the card a Stop click ended as stopped, shown under it; the card ends as a fresh message
+        with its end title and last tasks and the marked one goes. Unable to post anew, the marked card keeps
+        the end title."""
+        clicked_ts, title = stream.stream_ts, title_chunk["title"]
+        ended = [_ended_card_plan(title, stream.last_tasks)]
+        try:
+            posted = await client.chat_postMessage(channel=stream.channel, thread_ts=stream.thread_ts, text=title,
+                                                   blocks=ended)
+            stream.stream_ts = str(posted.get("ts") or "") if hasattr(posted, "get") else ""
+            if not stream.stream_ts:
+                raise RuntimeError("Slack chat.postMessage returned no timestamp")
+        except Exception as exc:
+            logger.info("[Slack] Clicked task card %s not posted anew: %s", clicked_ts, exc)
+            stream.stream_ts = clicked_ts
+            await client.chat_update(channel=stream.channel, ts=clicked_ts, text=title, blocks=ended)
+            return
+        try:
+            await client.api_call("chat.stopStream", json={"channel": stream.channel, "ts": clicked_ts})
+        except Exception as exc:
+            logger.debug("[Slack] Clicked task card %s already ended: %s", clicked_ts, exc)
+        try:
+            await client.api_call("chat.delete", json={"channel": stream.channel, "ts": clicked_ts})
+        except Exception as exc:
+            logger.info("[Slack] Clicked task card %s not deleted: %s", clicked_ts, exc)
+
     def native_task_card_end_outlives_cancel(self) -> bool:
         """``extra.task_card_end_outlives_cancel``: a stopped turn's card finishes ending (open tasks closed, end
         title) even when the turn's cleanup cancels the card task while it ends."""
@@ -2480,9 +2757,12 @@ class SlackAdapter(BasePlatformAdapter):
         if key is None:
             return SendResult(success=False, error="No Slack thread target")
         stream = self._native_task_card_streams.get(key)
+        if stream is not None and stream.frozen:
+            return SendResult(success=True, message_id=stream.stream_ts)
         if stream is None or stream.stopped:
             stream = _NativeTaskCardStream(team_id=key[0], channel=chat_id, thread_ts=key[2],
-                                           starter=str((metadata or {}).get("user_id") or ""))
+                                           starter=str((metadata or {}).get("user_id") or ""),
+                                           started_at=_turn_started_at((metadata or {}).get("message_id")))
             # No await between lookup and assignment, so racers share this lock.
             self._native_task_card_streams[key] = stream
             self._ended_task_cards.pop(key, None)
@@ -2492,10 +2772,14 @@ class SlackAdapter(BasePlatformAdapter):
             try:
                 client = self._get_client(chat_id, team_id=stream.team_id)
                 opening = not stream.stream_ts
-                if opening:
-                    await self._start_native_task_card_stream(client, stream, metadata)
                 chunks: list[dict[str, Any]] = [{"type": "plan_update", "title": str(title)[:256]}]
                 chunks.extend(self._task_card_chunk(task) for task in tasks)
+                if self.native_task_card_as_message():
+                    await self._publish_task_card_message(client, key, stream, str(title), chunks[1:])
+                    return SendResult(success=True, message_id=stream.stream_ts)
+                if opening:
+                    await self._start_native_task_card_stream(client, stream, metadata)
+                    self._agent_session_opened(key, stream)
                 stop_chunk = self._task_card_stop_chunk(stream)
                 opening_chunks = [stop_chunk] if stop_chunk else []
                 # chunks-only: Slack rejects markdown_text alongside chunks
@@ -2531,6 +2815,33 @@ class SlackAdapter(BasePlatformAdapter):
                 logger.error("[Slack] Native task-card progress error: %s", exc, exc_info=True)
                 return SendResult(success=False, error=str(exc), retryable=True)
 
+    def native_task_card_as_message(self) -> bool:
+        """``extra.task_card_as_message``: the card is a message posted once and edited in place, never a stream, so a
+        click on Slack's Stop finds no streaming message to mark "(stopped)" and the card ends where it stands."""
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        return self._truthy_config(extra.get("task_card_as_message", False))
+
+    async def _publish_task_card_message(self, client, key: tuple, stream: "_NativeTaskCardStream", title: str,
+                                         tasks: list[dict[str, Any]]) -> None:
+        plan = [_ended_card_plan(title, tasks)]
+        if not stream.stream_ts:
+            posted = await client.chat_postMessage(channel=stream.channel, thread_ts=stream.thread_ts, text=title,
+                                                   blocks=plan)
+            stream.stream_ts = str(posted.get("ts") or "") if hasattr(posted, "get") else ""
+            if not stream.stream_ts:
+                raise RuntimeError("Slack chat.postMessage returned no timestamp")
+            stream.last_tasks = tasks
+            self._agent_session_opened(key, stream)
+            return
+        try:
+            await client.chat_update(channel=stream.channel, ts=stream.stream_ts, text=title, blocks=plan)
+        except Exception as exc:
+            if not _slack_error_is(exc, "ratelimited"):
+                raise
+            logger.debug("[Slack] Task card %s edit skipped (rate limited); the next edit carries it", stream.stream_ts)
+            return
+        stream.last_tasks = tasks
+
     @staticmethod
     async def _start_native_task_card_stream(
         client, stream: _NativeTaskCardStream, metadata: Optional[dict[str, Any]]
@@ -2565,11 +2876,13 @@ class SlackAdapter(BasePlatformAdapter):
 
     async def _stop_native_task_card_stream(
         self, key: tuple[str, str, str], stream: _NativeTaskCardStream, title: str = "",
-        metadata: Optional[dict[str, Any]] = None) -> None:
+        metadata: Optional[dict[str, Any]] = None, *, freeze: bool = False) -> None:
         async with stream.lock:
             if stream.stopped:
                 return
-            stream.stopped = True
+            stream.stopped, stream.frozen = True, freeze
+            if stream.stop_clicked and title:
+                title = self._clicked_card_title(title)
             payload: dict[str, Any] = {"channel": stream.channel, "ts": stream.stream_ts}
             if title:
                 payload["chunks"] = [{"type": "plan_update", "title": title[:_TASK_CHUNK_TEXT_LIMIT]}]
@@ -2577,7 +2890,14 @@ class SlackAdapter(BasePlatformAdapter):
                 if self._app and stream.stream_ts:
                     client = self._get_client(stream.channel, team_id=stream.team_id)
                     try:
-                        await client.api_call("chat.stopStream", json=payload)
+                        if self.native_task_card_as_message():
+                            if title:
+                                await client.chat_update(channel=stream.channel, ts=stream.stream_ts, text=title,
+                                                         blocks=[_ended_card_plan(title, stream.last_tasks)])
+                        elif stream.stop_clicked and title:
+                            await self._end_clicked_task_card_anew(client, stream, payload["chunks"][0], metadata)
+                        else:
+                            await client.api_call("chat.stopStream", json=payload)
                     except Exception as exc:
                         if not (title and _slack_error_is(exc, "message_not_in_streaming_state")
                                 and self.native_task_card_replaces_sealed()):
@@ -2589,8 +2909,9 @@ class SlackAdapter(BasePlatformAdapter):
             except Exception as exc:  # pragma: no cover - defensive logging
                 logger.debug("[Slack] Native task-card stopStream failed: %s", exc)
             finally:
-                if self._native_task_card_streams.get(key) is stream:
+                if not freeze and self._native_task_card_streams.get(key) is stream:
                     self._native_task_card_streams.pop(key, None)
+                await self._agent_session_closed(stream)
 
     async def stop_native_task_card_progress(
         self, chat_id: str, *, reply_to: Optional[str] = None,
@@ -2600,7 +2921,9 @@ class SlackAdapter(BasePlatformAdapter):
         if key is None:
             return
         stream = self._native_task_card_streams.get(key)
-        if stream is not None:
+        if stream is not None and stream.frozen:
+            self._native_task_card_streams.pop(key, None)
+        elif stream is not None:
             await self._stop_native_task_card_stream(key, stream, title, metadata)
 
     def _suppressed_ignored(self, chat_id: str, what: str, *, level: int = logging.WARNING) -> bool:
@@ -2690,7 +3013,7 @@ class SlackAdapter(BasePlatformAdapter):
             # Track sent ts (and the thread root) so thread replies get answered
             # without an @mention.
             sent_ts = last_result.get("ts") if last_result else None
-            self._remember_sent(team_id, sent_ts, thread_ts)
+            self._remember_sent(team_id, sent_ts, thread_ts, answer=bool((metadata or {}).get("notify")))
             return SendResult(success=True, message_id=sent_ts, raw_response=last_result)
         except Exception as e:  # pragma: no cover - defensive logging
             # Clear the status even when the failure preceded thread_ts resolution:
@@ -2706,8 +3029,15 @@ class SlackAdapter(BasePlatformAdapter):
                 success=False, error=str(e), retryable=_retryable,
                 retry_after=self._retry_after_from_exc(e) if _retryable else None)
 
-    def _remember_sent(self, team_id: str, sent_ts: Optional[str], thread_ts: Optional[str]) -> None:
-        """Track a sent ts (and its thread root) so replies in that thread wake the bot unmentioned."""
+    def _remember_sent(self, team_id: str, sent_ts: Optional[str], thread_ts: Optional[str], *,
+                       answer: bool = False) -> None:
+        """Track a sent ts (and its thread root) so replies in that thread wake the bot unmentioned; a turn's
+        final reply (``answer``) is also kept for ``extra.edited_message_reanswer``."""
+        if sent_ts and answer and self._edited_message_reanswer():
+            answers = self.__dict__.setdefault("_answer_markers", {})
+            answers[self._workspace_message_marker(team_id, sent_ts)] = True
+            while len(answers) > self._PROCESSED_MESSAGE_TS_MAX:
+                answers.pop(next(iter(answers)))
         if sent_ts:
             self._bot_message_ts.add(self._workspace_message_marker(team_id, sent_ts))
             if thread_ts:
@@ -2775,7 +3105,7 @@ class SlackAdapter(BasePlatformAdapter):
             message_id = message_id or (files_sent or {}).get("message_id")
         if thread_ts:
             await self.stop_typing(chat_id, metadata=metadata)
-        self._remember_sent(team_id, message_id, thread_ts)
+        self._remember_sent(team_id, message_id, thread_ts, answer=bool((metadata or {}).get("notify")))
         return SendResult(success=True, message_id=message_id)
 
     async def _send_files_only(self, chat_id: str, files: List[str], thread_ts: Optional[str],
@@ -3970,6 +4300,7 @@ class SlackAdapter(BasePlatformAdapter):
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Swap the in-progress reaction for a final success/failure reaction."""
+        await self._quiet_turn_done(event)
         target = self._reacting_target(event)
         if target is None:
             return
@@ -5013,6 +5344,13 @@ class SlackAdapter(BasePlatformAdapter):
             fresh = time.time() - float(original_ts) <= self._edited_message_steer_seconds()
         except ValueError:
             fresh = False
+        if latest and fresh and self._edited_message_reanswer():
+            withdrawn = await self._withdraw_line_turn(source, team_id, channel_id, thread_ts, original_ts, author)
+            if withdrawn is None:
+                await self._keep_line_note(source, note)
+                return True
+            if withdrawn and self._extra_text("edited_message_withdrawn_note"):
+                note = f"{note}\n{self._extra_text('edited_message_withdrawn_note')}"
         if latest and fresh:
             await self.handle_message(MessageEvent(
                 text=note, message_type=MessageType.TEXT, source=source, raw_message=current,
@@ -5022,6 +5360,110 @@ class SlackAdapter(BasePlatformAdapter):
         else:
             await self._keep_line_note(source, note)
         return True
+
+    def _edited_message_reanswer(self) -> bool:
+        """``extra.edited_message_reanswer``: an edit of the author's latest message in a line, with only the
+        agent's posts for that line after it in the thread, stops the turn answering it, deletes those posts
+        and answers the edited text again (with ``extra.edited_message_note``)."""
+        return bool(self._extra_text("edited_message_note")) and self._extra_flag("edited_message_reanswer")
+
+    def _edited_message_stop_wait_seconds(self) -> float:
+        raw = self.config.extra.get("edited_message_stop_wait_seconds")
+        valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0
+        return float(raw) if valid else float(_EDITED_MESSAGE_STOP_WAIT_SECONDS)
+
+    def _withdraws_an_answer(self, team_id: str, posts: list[str]) -> bool:
+        answers = self.__dict__.get("_answer_markers", {})
+        return any(self._workspace_message_marker(team_id, ts) in answers for ts in posts)
+
+    async def _line_posts_after(
+        self, team_id: str, channel_id: str, thread_ts: Optional[str], original_ts: str, author: str,
+    ) -> Optional[tuple[list[str], bool]]:
+        """The agent's posts for ``author``'s line after ``original_ts`` in its thread, and whether anything
+        else was posted there after it; None when the thread cannot be read."""
+        own = {self._team_bot_user_ids.get(team_id) or self._bot_user_id, *self._team_bot_user_ids.values()}
+        own.discard(None)
+        client = self._get_client(channel_id, team_id=team_id or None)
+        try:
+            result = await client.conversations_replies(
+                channel=channel_id, ts=thread_ts or original_ts, oldest=original_ts, inclusive=False,
+                limit=_EDITED_MESSAGE_THREAD_READ_LIMIT, include_all_metadata=True)
+        except Exception:
+            logger.info("[Slack] The thread after an edited message could not be read", exc_info=True)
+            return None
+        posts, others = [], False
+        for msg in (result or {}).get("messages") or []:
+            ts = str(msg.get("ts") or "")
+            try:
+                after = float(ts) > float(original_ts)
+            except ValueError:
+                after = False
+            if not after:
+                continue
+            owner = self._line_of(msg)
+            if msg.get("user") in own and owner in (None, author):
+                posts.append(ts)
+            else:
+                others = True
+        return posts, others
+
+    def _line_turn_busy(self, session_key: str, runner: Any, team_id: str, channel_id: str,
+                        thread_ts: Optional[str], author: str) -> bool:
+        running = getattr(runner, "_running_agents", None) or {}
+        card_open = any(
+            not card.stopped and card.channel == channel_id and card.thread_ts == str(thread_ts or "")
+            and card.team_id == team_id and card.starter in ("", author)
+            for card in self._native_task_card_streams.values())
+        return session_key in running or session_key in self._active_sessions or card_open
+
+    async def _stop_line_turn(self, source: Any, team_id: str, channel_id: str, thread_ts: Optional[str],
+                              author: str) -> None:
+        """Stop the line's running turn as a stop command does and wait, within
+        ``extra.edited_message_stop_wait_seconds``, until it and its card have ended."""
+        runner = getattr(self, "gateway_runner", None)
+        interrupt = getattr(runner, "_interrupt_and_clear_session", None)
+        session_key_for = getattr(runner, "_session_key_for_source", None)
+        if not (callable(interrupt) and callable(session_key_for)):
+            return
+        session_key = session_key_for(source)
+        adapter_key = self._source_session_key(source)
+        running = getattr(runner, "_running_agents", None) or {}
+        if session_key not in running and adapter_key not in self._active_sessions:
+            return
+        from gateway.run import _INTERRUPT_REASON_STOP
+        logger.info("[Slack] An edit stops the turn answering it in %s", session_key)
+        await interrupt(session_key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
+                        invalidation_reason="edited_message")
+        deadline = time.monotonic() + self._edited_message_stop_wait_seconds()
+        while (self._line_turn_busy(session_key, runner, team_id, channel_id, thread_ts, author)
+               or adapter_key in self._active_sessions) and time.monotonic() < deadline:
+            await asyncio.sleep(_EDITED_MESSAGE_STOP_POLL_SECONDS)
+
+    async def _withdraw_line_turn(
+        self, source: Any, team_id: str, channel_id: str, thread_ts: Optional[str], original_ts: str, author: str,
+    ) -> Optional[bool]:
+        """Stop, then delete what the line posted after the edited message and its result reaction. None (and
+        nothing touched) when anyone else posted after it or the thread cannot be read; else whether an
+        answer was among the deleted posts."""
+        before = await self._line_posts_after(team_id, channel_id, thread_ts, original_ts, author)
+        if before is None or before[1]:
+            return None
+        await self._stop_line_turn(source, team_id, channel_id, thread_ts, author)
+        after = await self._line_posts_after(team_id, channel_id, thread_ts, original_ts, author)
+        posts = list(dict.fromkeys([*before[0], *(after[0] if after else [])]))
+        client = self._get_client(channel_id, team_id=team_id or None)
+        for ts in posts:
+            try:
+                await client.chat_delete(channel=channel_id, ts=ts)
+            except Exception as exc:
+                logger.info("[Slack] Post %s of an edited message's turn not deleted: %s", ts, exc)
+        for emoji in ("white_check_mark", "x"):
+            await self._react(channel_id, original_ts, emoji, team_id, remove=True)
+        is_dm = getattr(source, "chat_type", "") == "dm"
+        self._drop_ended_task_card(team_id, channel_id, thread_ts, self._thread_line_owner(
+            channel_id, thread_ts, author, team_id, is_dm=is_dm))
+        logger.info("[Slack] An edit withdrew %d post(s) and answers again", len(posts))
+        return self._withdraws_an_answer(team_id, posts)
 
     def _line_store(self) -> tuple[Any, Any]:
         """The gateway's session-key builder and session DB, where a line's notes and handed messages are kept."""
@@ -5247,7 +5689,8 @@ class SlackAdapter(BasePlatformAdapter):
             watermark_ts = self._get_thread_watermark(**watermark_args)
             if watermark_ts:
                 await _fetch(after_ts=watermark_ts, force_refresh=True)
-        self._set_thread_watermark(watermark_ts=ts, **watermark_args)
+        read_through = self._line_read_through.get(_line_read_key(team_id, channel_id, event_thread_ts, line_owner), "")
+        self._set_thread_watermark(watermark_ts=_later_ts(ts, read_through) if line_owner else ts, **watermark_args)
         self._mark_thread_rehydration_checked(channel_id, event_thread_ts, user_id, team_id)
         return channel_context, thread_root_media_urls, thread_root_media_types
 
@@ -5348,6 +5791,8 @@ class SlackAdapter(BasePlatformAdapter):
                 (_bot_profile.get("name") if isinstance(_bot_profile, dict) else "") or "",
                 event.get("channel", ""), event.get("ts", ""), event.get("thread_ts", ""))
         if event.get("subtype") == "message_changed":
+            if await self._quiet_edit_taken(event, payload):
+                return None
             if await self._edit_reaches_its_line(event, payload):
                 return None
             event = self._normalize_changed_message(event)
@@ -5359,7 +5804,8 @@ class SlackAdapter(BasePlatformAdapter):
         # the same ts must not suppress each other.
         event_ts = event.get("_slack_changed_event_ts") or event.get("ts", "")
         dedup_team_id = self._event_team_id(event, payload)
-        if event_ts and self._dedup.is_duplicate(self._workspace_event_id(dedup_team_id, event_ts)):
+        if event_ts and not self._quiet_released(dedup_team_id, event_ts) \
+                and self._dedup.is_duplicate(self._workspace_event_id(dedup_team_id, event_ts)):
             return None
         channel_id = event.get("channel", "")
         if self._is_ignored_channel(channel_id):
@@ -5521,6 +5967,12 @@ class SlackAdapter(BasePlatformAdapter):
             await self._keep_handed_message(team_id, channel_id, thread_ts, user_id, _claim_ts, is_dm=is_dm)
         self._drop_ended_task_card(
             team_id, channel_id, thread_ts, self._thread_line_owner(channel_id, thread_ts, user_id, team_id, is_dm=is_dm))
+        if await self._quiet_hold_taken(
+                event, payload, team_id=dedup_team_id, channel_id=channel_id, thread_ts=event_thread_ts or "",
+                user_id=user_id, ts=ts, is_dm=is_dm, in_shared_thread=is_thread_reply and not is_one_to_one_dm,
+                addressed=is_mentioned or is_command_text or force_process, routing_text=routing_text,
+                bot_uid=bot_uid):
+            return
         if is_mentioned:
             text, original_text, command_probe_text, is_command_text = self._apply_bot_mention(
                 text, original_text, command_probe_text, is_command_text, bot_uid, thread_ts,
@@ -5551,6 +6003,7 @@ class SlackAdapter(BasePlatformAdapter):
                 thread_ts=event_thread_ts, team_id=team_id, user_id=user_id, text=routing_text,
                 bot_uid=bot_uid))
         msg_event.source.event_proof = _event_proof_of(payload)
+        msg_event.source.unaddressed = self._quiet_unaddressed(dedup_team_id, ts, msg_event.reply_expected)
         if self._slack_group_chat_flag():
             msg_event.source.group_chat = await self._is_group_chat(
                 is_one_to_one_dm=is_one_to_one_dm, is_dm=is_dm, channel_id=channel_id, team_id=team_id,
@@ -6752,7 +7205,8 @@ class SlackAdapter(BasePlatformAdapter):
         extras: list[str] = []
 
         def _unseen(piece: str, base: str) -> bool:
-            return piece not in base and all(piece not in e for e in extras)
+            piece, base = _without_zero_width(piece), _without_zero_width(base)
+            return piece not in base and all(piece not in _without_zero_width(e) for e in extras)
 
         if blocks:
             rich_text = _extract_additional_text_from_slack_blocks(
@@ -6905,8 +7359,13 @@ class SlackAdapter(BasePlatformAdapter):
         See #23918.
         """
         bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
+        read_key = _line_read_key(team_id, channel_id, thread_ts, line_owner)
         if line_owner and without_own and after_ts:
-            after_ts = _line_seen_through(messages, line_owner, current_ts, after_ts)
+            after_ts = _later_ts(_line_seen_through(
+                messages, line_owner, current_ts, after_ts, unread=self._quiet_unread_for(team_id, current_ts)),
+                self._line_read_through.get(read_key, ""))
+        if line_owner:
+            self._remember_line_read(read_key, messages)
         context_parts = []
         parent_text = ""
         for msg in messages:
@@ -6955,6 +7414,15 @@ class SlackAdapter(BasePlatformAdapter):
                     "(not yet in conversation history):]")
             content = header + "\n" + "\n".join(context_parts) + "\n[End of thread context]\n\n"
         return content, parent_text
+
+    def _remember_line_read(self, read_key: str, messages: list[dict[str, Any]]) -> None:
+        """A line has read the thread through the newest message it was shown (in memory: a line's first turn
+        has no session to store it in, and a restart forgets it, when the line falls back to its owner's last message)."""
+        newest = _later_ts(self._line_read_through.pop(read_key, ""), *(m.get("ts", "") for m in messages))
+        if newest:
+            self._line_read_through[read_key] = newest
+        while len(self._line_read_through) > self._THREAD_CACHE_MAX:
+            del self._line_read_through[next(iter(self._line_read_through))]
 
     def _is_own_bot_message(self, msg: dict, team_id: str) -> bool:
         """Posted by this bot's own account (Slack user id and bot flag, never a display name)."""
@@ -7919,17 +8387,40 @@ async def _message_ts_of_upload(client, file_obj: Dict[str, Any], chat_id: str) 
 
 
 
-def _line_seen_through(messages: list, line_owner: str, current_ts: str, after_ts: str) -> str:
+def _without_zero_width(text: str) -> str:
+    """``text`` without the zero-width space the mrkdwn renderer puts after emphasis before punctuation, which the
+    message's plain ``text`` lacks."""
+    return text.replace("\u200b", "")
+
+
+def _line_read_key(team_id: str, channel_id: str, thread_ts: str, line_owner: str) -> str:
+    return f"{team_id}:{channel_id}:{thread_ts}:{line_owner}"
+
+
+def _later_ts(*stamps: str) -> str:
+    """The latest of Slack timestamps ("" when none is one)."""
+    def _ts(value: str) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+    return max((stamp for stamp in stamps if _ts(stamp) > 0), key=_ts, default="")
+
+
+def _line_seen_through(
+        messages: list, line_owner: str, current_ts: str, after_ts: str, unread: Any = ()) -> str:
     """How far a line has read: its watermark, or its owner's last message before this one when later.
-    Every message of the owner was a turn of the line, which read the thread up to it; a line's first turn
-    runs before its session exists, so that turn's watermark is never stored."""
+    Every message of the owner was a turn of the line, which read the thread up to it, except ``unread``
+    (held while the thread went quiet, ``thread_quiet_seconds``); a line's first turn runs before its
+    session exists, so that turn's watermark is never stored."""
     def _ts(value: str) -> float:
         try:
             return float(value)
         except (TypeError, ValueError):
             return 0.0
     owned = [m.get("ts", "") for m in messages
-             if m.get("user") == line_owner and _ts(m.get("ts", "")) < _ts(current_ts)]
+             if m.get("user") == line_owner and _ts(m.get("ts", "")) < _ts(current_ts)
+             and m.get("ts", "") not in unread]
     return max([after_ts, *owned], key=_ts)
 
 

@@ -514,3 +514,59 @@ def test_the_own_engine_dir_switch_is_off_by_default_known_to_the_config_and_bri
 
     monkeypatch.setattr(media_policy, "_routed_gateway_cfg", lambda: {"fetch_own_engine_dir_files": False})
     assert not media_policy.media_delivery_fetch_own_engine_dir_files()
+
+
+ALICE, BOB = "person:T0ACME001-U0ALICE01", "person:T0ACME001-U0BOB0001"
+
+
+@pytest.fixture
+def pointers(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """The host's session → shared-sandbox pointers (terminal.docker_shared_sandbox), empty for each test."""
+    registry: dict = {}
+    monkeypatch.setattr(terminal_tool, "_container_aliases", registry)
+    return registry
+
+
+def test_a_reply_fetches_from_the_shared_sandbox_the_host_pointed_its_session_at(
+        home: Path, sandboxes: dict, pointers: dict, trusted: None) -> None:
+    terminal_tool.register_container_alias(OWN, ALICE)
+    sandboxes[ALICE] = _Sandbox({"/workspace/outputs/sample.png": b"png"})
+
+    delivered, _ = _deliver("MEDIA:/workspace/outputs/sample.png", {SESSION_KEY: OWN})
+
+    assert [Path(path).read_bytes() for path in delivered] == [b"png"]
+    assert all(_chat_documents(home).resolve() in Path(path).parents for path in delivered)
+
+
+def test_redteam_a_session_the_host_never_pointed_at_a_shared_sandbox_fetches_nothing_from_it(
+        home: Path, sandboxes: dict, pointers: dict, trusted: None) -> None:
+    sandboxes[ALICE] = _Sandbox({REPORT: b"alice"})
+
+    delivered, _ = _deliver(f"MEDIA:{REPORT}", {SESSION_KEY: OWN})
+
+    assert delivered == []
+    assert sandboxes[ALICE].fetched == []
+
+
+def test_redteam_a_persons_session_never_reaches_another_persons_sandbox(
+        home: Path, sandboxes: dict, pointers: dict, trusted: None) -> None:
+    terminal_tool.register_container_alias(OWN, ALICE)
+    terminal_tool.register_container_alias(OTHER, BOB)
+    sandboxes[ALICE] = _Sandbox({})
+    sandboxes[BOB] = _Sandbox({REPORT: b"bob"})
+
+    delivered, _ = _deliver(f"MEDIA:{REPORT}", {SESSION_KEY: OWN})
+
+    assert delivered == []
+    assert sandboxes[BOB].fetched == []
+
+
+def test_redteam_a_pointer_to_a_sandbox_shared_beyond_sessions_fetches_nothing(
+        home: Path, sandboxes: dict, pointers: dict, trusted: None) -> None:
+    terminal_tool.register_container_alias(OWN, "default")
+    sandboxes["default"] = _Sandbox({REPORT: b"shared"}, session_scoped=False)
+
+    delivered, _ = _deliver(f"MEDIA:{REPORT}", {SESSION_KEY: OWN})
+
+    assert delivered == []
+    assert sandboxes["default"].fetched == []
