@@ -198,6 +198,18 @@ async def test_a_line_leaves_its_own_posts_out_and_reads_other_lines_by_their_re
 
 
 @pytest.mark.asyncio
+async def test_another_lines_reply_reads_once_though_its_block_carries_the_renderers_zero_width_space(lines):
+    first = _said("1700000000.000020", "hi")
+    await _open_line(lines, ANN, first["ts"], [ROOT, first])
+    reply = _posted("1700000000.000030", "3 + 4 is *7*.", owner=BEN)
+    reply["blocks"][0]["text"]["text"] = "3 + 4 is *7*\u200b."
+    current = _said("1700000000.000090", "and now?")
+    _arm(lines, [ROOT, first, reply, current])
+    backfill = _backfill(await _admit(lines, _message(current["text"], current["ts"])))
+    assert backfill.count("3 + 4 is") == 1
+
+
+@pytest.mark.asyncio
 async def test_a_new_line_reads_the_whole_thread_with_each_post_under_its_line(lines):
     current = _said("1700000000.000090", f"<@{BOT_USER_ID}> same for me", user=BEN)
     card = {"ts": "1700000000.000020", "user": BOT_USER_ID, "bot_id": "B_SELF", "text": "Worked for 12s",

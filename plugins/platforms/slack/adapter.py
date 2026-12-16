@@ -7205,7 +7205,8 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         extras: list[str] = []
 
         def _unseen(piece: str, base: str) -> bool:
-            return piece not in base and all(piece not in e for e in extras)
+            piece, base = _without_zero_width(piece), _without_zero_width(base)
+            return piece not in base and all(piece not in _without_zero_width(e) for e in extras)
 
         if blocks:
             rich_text = _extract_additional_text_from_slack_blocks(
@@ -8384,6 +8385,12 @@ async def _message_ts_of_upload(client, file_obj: Dict[str, Any], chat_id: str) 
     return None
 
 
+
+
+def _without_zero_width(text: str) -> str:
+    """``text`` without the zero-width space the mrkdwn renderer puts after emphasis before punctuation, which the
+    message's plain ``text`` lacks."""
+    return text.replace("\u200b", "")
 
 
 def _line_read_key(team_id: str, channel_id: str, thread_ts: str, line_owner: str) -> str:
