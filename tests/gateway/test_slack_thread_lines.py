@@ -128,6 +128,56 @@ async def test_a_lines_second_turn_reads_only_what_came_after_its_owners_last_me
 
 
 @pytest.mark.asyncio
+async def test_a_lines_next_turn_leaves_out_what_its_first_turn_already_read(lines):
+    first = _said("1700000000.000020", "hi")
+    seen = _said("1700000000.000030", "I want dumplings", user=BEN)
+    await _open_line(lines, ANN, first["ts"], [ROOT, first, seen])
+    current = _said("1700000000.000090", "and now?")
+    _arm(lines, [ROOT, first, seen, _said("1700000000.000050", "I'm out friday", user=BEN), current])
+    backfill = _backfill(await _admit(lines, _message(current["text"], current["ts"])))
+    assert "I want dumplings" not in backfill and "I'm out friday" in backfill
+
+
+@pytest.mark.asyncio
+async def test_a_lines_later_turns_leave_out_what_the_turn_before_read(lines):
+    first = _said("1700000000.000020", "hi")
+    await _open_line(lines, ANN, first["ts"], [ROOT, first])
+    second = _said("1700000000.000040", "and then?")
+    after_second = _said("1700000000.000050", "budget is 40k", user=BEN)
+    _arm(lines, [ROOT, first, second, after_second])
+    assert "budget is 40k" in _backfill(await _admit(lines, _message(second["text"], second["ts"])))
+    third = _said("1700000000.000090", "anything else?")
+    _arm(lines, [ROOT, first, second, after_second, _said("1700000000.000060", "I'm out friday", user=BEN), third])
+    backfill = _backfill(await _admit(lines, _message(third["text"], third["ts"])))
+    assert "budget is 40k" not in backfill and "I'm out friday" in backfill
+
+
+@pytest.mark.asyncio
+async def test_redteam_a_line_that_forgot_how_far_it_read_repeats_rather_than_misses(lines):
+    first = _said("1700000000.000020", "hi")
+    seen = _said("1700000000.000030", "I want dumplings", user=BEN)
+    await _open_line(lines, ANN, first["ts"], [ROOT, first, seen])
+    lines._line_read_through.clear()
+    current = _said("1700000000.000090", "and now?")
+    _arm(lines, [ROOT, first, seen, _said("1700000000.000050", "I'm out friday", user=BEN), current])
+    backfill = _backfill(await _admit(lines, _message(current["text"], current["ts"])))
+    assert "I want dumplings" in backfill and "I'm out friday" in backfill
+
+
+@pytest.mark.asyncio
+async def test_redteam_how_far_one_line_read_leaves_another_lines_reading_alone(lines):
+    first = _said("1700000000.000020", "hi")
+    await _open_line(lines, ANN, first["ts"], [ROOT, first])
+    bens = _said("1700000000.000030", "my calendar?", user=BEN)
+    later = _said("1700000000.000040", "and tomorrow?", user=BEN)
+    await _open_line(lines, BEN, later["ts"], [ROOT, first, bens, later])
+    current = _said("1700000000.000090", "and now?")
+    _arm(lines, [ROOT, first, bens, later, current])
+    backfill = _backfill(await _admit(lines, _message(current["text"], current["ts"])))
+    assert "my calendar?" in backfill and "and tomorrow?" in backfill
+
+
+@pytest.mark.asyncio
 async def test_a_line_leaves_its_own_posts_out_and_reads_other_lines_by_their_record(lines):
     first = _said("1700000000.000020", "hi")
     await _open_line(lines, ANN, first["ts"], [ROOT, first])
