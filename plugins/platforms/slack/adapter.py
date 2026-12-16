@@ -1214,6 +1214,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         # long retry loops used to spam threads with dozens of out-of-order status messages.
         self._status_message_ids: dict[tuple[str, str, str], str] = {}
         self._thread_context_cache: dict[str, _ThreadContextCache] = {}
+        self._line_read_through: dict[str, str] = {}
         # (team_id, channel_id, thread_ts) → Slack ids that spoke in or were @mentioned in the thread
         # (``thread_reply_judgement``); seeded once from its history, then kept from each message.
         self._thread_people: dict[tuple[str, str, str], set] = {}
@@ -5688,7 +5689,8 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
             watermark_ts = self._get_thread_watermark(**watermark_args)
             if watermark_ts:
                 await _fetch(after_ts=watermark_ts, force_refresh=True)
-        self._set_thread_watermark(watermark_ts=ts, **watermark_args)
+        read_through = self._line_read_through.get(_line_read_key(team_id, channel_id, event_thread_ts, line_owner), "")
+        self._set_thread_watermark(watermark_ts=_later_ts(ts, read_through) if line_owner else ts, **watermark_args)
         self._mark_thread_rehydration_checked(channel_id, event_thread_ts, user_id, team_id)
         return channel_context, thread_root_media_urls, thread_root_media_types
 
@@ -7203,7 +7205,8 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         extras: list[str] = []
 
         def _unseen(piece: str, base: str) -> bool:
-            return piece not in base and all(piece not in e for e in extras)
+            piece, base = _without_zero_width(piece), _without_zero_width(base)
+            return piece not in base and all(piece not in _without_zero_width(e) for e in extras)
 
         if blocks:
             rich_text = _extract_additional_text_from_slack_blocks(
@@ -7356,9 +7359,13 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         See #23918.
         """
         bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
+        read_key = _line_read_key(team_id, channel_id, thread_ts, line_owner)
         if line_owner and without_own and after_ts:
-            after_ts = _line_seen_through(
-                messages, line_owner, current_ts, after_ts, unread=self._quiet_unread_for(team_id, current_ts))
+            after_ts = _later_ts(_line_seen_through(
+                messages, line_owner, current_ts, after_ts, unread=self._quiet_unread_for(team_id, current_ts)),
+                self._line_read_through.get(read_key, ""))
+        if line_owner:
+            self._remember_line_read(read_key, messages)
         context_parts = []
         parent_text = ""
         for msg in messages:
@@ -7407,6 +7414,15 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
                     "(not yet in conversation history):]")
             content = header + "\n" + "\n".join(context_parts) + "\n[End of thread context]\n\n"
         return content, parent_text
+
+    def _remember_line_read(self, read_key: str, messages: list[dict[str, Any]]) -> None:
+        """A line has read the thread through the newest message it was shown (in memory: a line's first turn
+        has no session to store it in, and a restart forgets it, when the line falls back to its owner's last message)."""
+        newest = _later_ts(self._line_read_through.pop(read_key, ""), *(m.get("ts", "") for m in messages))
+        if newest:
+            self._line_read_through[read_key] = newest
+        while len(self._line_read_through) > self._THREAD_CACHE_MAX:
+            del self._line_read_through[next(iter(self._line_read_through))]
 
     def _is_own_bot_message(self, msg: dict, team_id: str) -> bool:
         """Posted by this bot's own account (Slack user id and bot flag, never a display name)."""
@@ -8369,6 +8385,26 @@ async def _message_ts_of_upload(client, file_obj: Dict[str, Any], chat_id: str) 
     return None
 
 
+
+
+def _without_zero_width(text: str) -> str:
+    """``text`` without the zero-width space the mrkdwn renderer puts after emphasis before punctuation, which the
+    message's plain ``text`` lacks."""
+    return text.replace("\u200b", "")
+
+
+def _line_read_key(team_id: str, channel_id: str, thread_ts: str, line_owner: str) -> str:
+    return f"{team_id}:{channel_id}:{thread_ts}:{line_owner}"
+
+
+def _later_ts(*stamps: str) -> str:
+    """The latest of Slack timestamps ("" when none is one)."""
+    def _ts(value: str) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+    return max((stamp for stamp in stamps if _ts(stamp) > 0), key=_ts, default="")
 
 
 def _line_seen_through(
