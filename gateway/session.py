@@ -104,6 +104,9 @@ class SessionSource:
     # Wire-invisible: the adapter marks a turn nobody addressed to the bot (Slack ``thread_quiet_seconds``: held
     # replies judged once the thread went quiet). Bound per turn as HERMES_SESSION_UNADDRESSED.
     unaddressed: Optional[bool] = field(default=None, compare=False)
+    # Wire-invisible: the owners of the other lines the bot has replied in, in this thread (Slack ``thread_lines``), as
+    # ``(user id, display name)`` in thread order. Bound per turn as HERMES_SESSION_OTHER_LINE_OWNERS.
+    other_line_owners: Optional[tuple[tuple[str, str], ...]] = field(default=None, repr=False, compare=False)
     # Wire-invisible: the message that started the work a background wake carries on (the wake's own
     # ``message_id`` is cleared). Bound per turn as HERMES_SESSION_ORIGIN_MESSAGE_ID.
     origin_message_id: Optional[str] = field(default=None, compare=False)

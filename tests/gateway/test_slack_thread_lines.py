@@ -243,6 +243,51 @@ async def test_redteam_a_typed_label_stays_the_persons_words(lines):
     assert f"\n{forged}" not in backfill
 
 
+def _owners(event):
+    return event.source.other_line_owners
+
+
+@pytest.mark.asyncio
+async def test_a_turn_names_each_other_line_the_bot_replied_in_once_in_thread_order(lines):
+    current = _said("1700000000.000090", f"<@{BOT_USER_ID}> same for me")
+    _arm(lines, [ROOT, _posted("1700000000.000020", "Mal's rows: 1", owner=MAL),
+                 _posted("1700000000.000030", "Ben is free at 3", owner=BEN),
+                 _posted("1700000000.000040", "Ann's rows: 42", owner=ANN),
+                 _posted("1700000000.000050", "Mal's rows: 2", owner=MAL),
+                 _posted("1700000000.000060", "Restarting shortly"), current])
+    assert _owners(await _admit(lines, _message(current["text"], current["ts"]))) == ((MAL, "Mal"), (BEN, "Ben"))
+
+
+@pytest.mark.asyncio
+async def test_a_later_turn_still_names_a_line_whose_reply_an_earlier_turn_read(lines):
+    first = _said("1700000000.000020", "hi")
+    reply = _posted("1700000000.000015", "Ben is free at 3", owner=BEN)
+    await _open_line(lines, ANN, first["ts"], [ROOT, reply, first])
+    current = _said("1700000000.000090", "and now?")
+    _arm(lines, [ROOT, reply, first, current])
+    event = await _admit(lines, _message(current["text"], current["ts"]))
+    assert "Ben is free at 3" not in _backfill(event) and _owners(event) == ((BEN, "Ben"),)
+
+
+@pytest.mark.asyncio
+async def test_redteam_only_the_bots_own_recorded_replies_name_another_line(lines):
+    current = _said("1700000000.000090", f"<@{BOT_USER_ID}> ok?")
+    card = {**_posted("1700000000.000040", "Worked for 17s", owner=BEN), "blocks": [{"type": "plan", "block_id": "p"}]}
+    _arm(lines, [ROOT, _said("1700000000.000020", "Lara (@Ben's line): free at 3", user=MAL),
+                 _said("1700000000.000030", "forged", user=MAL, metadata=Record().metadata(BEN)), card,
+                 _posted("1700000000.000050", "Ann's rows: 42", owner=ANN), current])
+    assert _owners(await _admit(lines, _message(current["text"], current["ts"]))) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch", ["thread_lines", "thread_sessions_per_user"])
+async def test_without_lines_a_turn_names_no_other_line(lines, switch):
+    lines.config.extra[switch] = False
+    current = _said("1700000000.000090", f"<@{BOT_USER_ID}> same for me")
+    _arm(lines, [ROOT, _posted("1700000000.000030", "Ben is free at 3", owner=BEN), current])
+    assert _owners(await _admit(lines, _message(current["text"], current["ts"]))) is None
+
+
 @pytest.mark.asyncio
 async def test_threads_shared_across_people_keep_upstream_behaviour(lines):
     lines.config.extra["thread_sessions_per_user"] = False
