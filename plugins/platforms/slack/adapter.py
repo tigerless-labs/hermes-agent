@@ -6004,6 +6004,9 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
                 bot_uid=bot_uid))
         msg_event.source.event_proof = _event_proof_of(payload)
         msg_event.source.unaddressed = self._quiet_unaddressed(dedup_team_id, ts, msg_event.reply_expected)
+        msg_event.source.other_line_owners = await self._other_line_owners(
+            channel_id, event_thread_ts if is_thread_reply else None, team_id,
+            line_owner=self._thread_line_owner(channel_id, event_thread_ts, user_id, team_id, is_dm=is_dm))
         if self._slack_group_chat_flag():
             msg_event.source.group_chat = await self._is_group_chat(
                 is_one_to_one_dm=is_one_to_one_dm, is_dm=is_dm, channel_id=channel_id, team_id=team_id,
@@ -7979,6 +7982,20 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
             logger.debug("[Slack] Thread line record unreadable", exc_info=True)
             return None
         return owner if isinstance(owner, str) and owner else None
+
+    async def _other_line_owners(
+        self, channel_id: str, thread_ts: Optional[str], team_id: str, *, line_owner: str,
+    ) -> Optional[tuple[tuple[str, str], ...]]:
+        """``SessionSource.other_line_owners``: whose other lines the bot replied in, over the whole thread as this
+        turn's hydration read it (cache, no API call), not only the part new to this line."""
+        if not (line_owner and thread_ts) or self._slack_line_record() is None:
+            return None
+        cached = self._thread_context_cache.get(self._thread_cache_key(channel_id, thread_ts, team_id))
+        owners = dict.fromkeys(
+            self._line_of(msg) for msg in (cached.messages if cached else ())
+            if msg.get("ts") != thread_ts and self._is_own_bot_message(msg, team_id) and not _only_task_card(msg))
+        return tuple([(owner, await self._resolve_user_name(owner, chat_id=channel_id, team_id=team_id))
+                      for owner in owners if owner and owner != line_owner]) or None
 
     async def _other_line_context(
         self, msg: dict, msg_text: str, line_owner: str, team_id: str, channel_id: str) -> str:
