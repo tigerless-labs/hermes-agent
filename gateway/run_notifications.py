@@ -25,6 +25,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionEntry, SessionSource, SessionStore
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
 from gateway.run_notifications_ownership import GatewayNotificationOwnershipMixin
+from gateway.background_turn import BACKGROUND_TURN
 from gateway.wake_starter import wakes_as_starter
 
 # Log-record parity with the origin module.
@@ -1117,6 +1118,16 @@ class GatewayNotificationsMixin(GatewayNotificationOwnershipMixin):
             return _transport.adapter
         return next((a for p, a in adapters.items() if p.value == platform_name), None)
 
+    async def _wakes_background_session(self, session_key: str, source) -> bool:
+        """Whether the wake lands in a session a background turn ran in (its wake is background too)."""
+        from gateway.background_turn import background_session
+        try:
+            key = session_key or self._session_key_for_source(source)
+            return await asyncio.to_thread(background_session, self.session_store, key)
+        except Exception as exc:
+            logger.warning("Background-session lookup failed for a wake (%s); it runs as an ordinary turn", exc)
+            return False
+
     async def _inject_watch_notification(
         self, synth_text: str, evt: dict, *, raise_not_accepted: bool = False,
     ) -> Optional[bool]:
@@ -1175,6 +1186,8 @@ class GatewayNotificationsMixin(GatewayNotificationOwnershipMixin):
                 metadata["gateway_proven_session_id"] = proven_session_id
             if completion_ids := evt.get("completion_ids"):
                 metadata["gateway_completion_ids"] = list(completion_ids)
+            if await self._wakes_background_session(session_key, source):
+                metadata[BACKGROUND_TURN] = True
             # The queued event's ``message_id`` is the message that STARTED the process, and the
             # persisted origin carries the same stale id. A synthetic completion is not a reply to
             # it: by delivery time the user has often continued elsewhere, and an event anchored

@@ -28,7 +28,10 @@ from gateway.platforms.event import MessageEvent
 from gateway.response_filters import (
     display_kind_for_event, is_machinery_display_kind, reply_expected_metadata, silence_allowed,
 )
-from gateway.background_turn import background_metadata, background_turn, enter_turn, handling_background_turn
+from gateway.background_turn import (
+    background_event, background_metadata, background_turn, enter_turn, handling_background_turn,
+    remember_background_session,
+)
 from gateway.final_reply_blocks import agent_reply
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
 from gateway.interim_scope import interim_allowed
@@ -2151,6 +2154,14 @@ class GatewayTurnMixin:
             title_user_message=title_user_message,
         ), _session_env_tokens
 
+    async def _hmwa_remember_background_session(self, session_key: str) -> None:
+        """Mark the session background, so the turns the gateway starts in it later send nothing either."""
+        try:
+            await asyncio.to_thread(remember_background_session, self.session_store, session_key)
+        except Exception as exc:
+            logger.error("Could not mark session %s background; its later wakes would answer its origin: %s",
+                         session_key, exc)
+
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
         enter_turn(event)
@@ -2168,6 +2179,8 @@ class GatewayTurnMixin:
         if resolved is None:
             return
         source, session_entry, session_key = resolved
+        if background_event(event):
+            await self._hmwa_remember_background_session(session_key)
         prepared, _session_env_tokens = await self._hmwa_prepare_turn(
             event, source, session_entry, session_key, _quick_key, run_generation,
         )
