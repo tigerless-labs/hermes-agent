@@ -21,6 +21,7 @@ from agent.i18n import t
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id
 from gateway.platforms.base import BasePlatformAdapter
+from gateway.background_turn import BACKGROUND_TURN, background_entry
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource, build_session_key
 from gateway.restart import (
@@ -621,7 +622,9 @@ class GatewayStartupMixin:
             _resume_state.turn.started_ts = time.time()
             self._persist_active_agents()
             # Empty-text internal event: the _is_resume_pending branch prepends the reason-aware note.
-            event = MessageEvent(text="", message_type=MessageType.TEXT, source=source, internal=True)
+            # A background session resumes in the background: its stored origin is no place to answer.
+            event = MessageEvent(text="", message_type=MessageType.TEXT, source=source, internal=True,
+                                 metadata={BACKGROUND_TURN: True} if background_entry(entry) else {})
             task = self._retain_background_task(
                 asyncio.create_task(self._run_startup_resume_event(adapter, event, entry.session_key))
             )
