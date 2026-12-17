@@ -15,7 +15,7 @@ import gateway.run as gateway_run
 from gateway.background_turn import BACKGROUND_SESSION, BACKGROUND_TURN, background_session
 from gateway.platforms.base import MessageEvent, MessageType
 from tests.gateway.test_plugin_background_injection import _grant_background, _record_turns
-from tests.gateway.test_plugin_origin_injection import (  # noqa: F401  (gateway is a fixture)
+from tests.gateway.test_plugin_origin_injection import (
     _context, _origin, _publish, _settle, gateway,
 )
 
@@ -56,7 +56,7 @@ async def test_a_background_turn_marks_its_session_and_an_ordinary_one_does_not(
 
 @pytest.mark.asyncio
 async def test_a_wake_in_a_background_session_runs_and_sends_nothing(gateway):
-    runner, alpha = gateway.runner, gateway.adapters["alpha"]
+    alpha = gateway.adapters["alpha"]
     turns = await _inject(gateway)
     await _wake(gateway, BACKGROUND_KEY)
     first, wake = turns
