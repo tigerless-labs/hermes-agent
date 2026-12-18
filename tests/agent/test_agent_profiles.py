@@ -149,6 +149,11 @@ def test_off_without_a_directory(tmp_path):
     assert ap.settings({"agent_profiles": {"dir": str(tmp_path)}}).directory == tmp_path
 
 
+@pytest.mark.parametrize("named", ["${LARA_AGENT_PROFILES_DIR}", "no-such-directory"])
+def test_off_when_the_directory_does_not_exist(tmp_path, named):
+    assert ap.settings({"agent_profiles": {"dir": str(tmp_path / named)}}) is None
+
+
 def test_a_missing_directory_loads_nothing_without_raising(tmp_path):
     loaded = ap.load_profiles(tmp_path / "absent", known_tools=KNOWN, roles=ROLES)
     assert loaded.profiles == {} and loaded.errors == {}

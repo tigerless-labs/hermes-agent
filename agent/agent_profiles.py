@@ -2,7 +2,7 @@
 
 A profile here is an agent definition (prompt blocks, tool whitelist, model role, output schema), shaped after
 Muse's agent definitions. It is not a Hermes profile (a whole separate home). Off unless ``agent_profiles.dir``
-names a directory of ``<id>.toml`` files.
+names an existing directory of ``<id>.toml`` files.
 
 Each profile declares one identity: ``speaker`` profiles run as delegated children inside the gateway with the
 speaker's credentials; ``none`` profiles run only through the background run-step, in their own process, with no
@@ -62,12 +62,12 @@ class Settings:
 
 
 def settings(config: Optional[dict]) -> Optional[Settings]:
-    """The ``agent_profiles`` section, or None when no directory is set (the feature is off)."""
+    """The ``agent_profiles`` section, or None when it names no existing directory (the feature is off)."""
     section = (config or {}).get(CONFIG_KEY) or {}
     if not isinstance(section, dict):
         return None
     directory = str(section.get("dir") or "").strip()
-    if not directory:
+    if not directory or not Path(directory).is_dir():
         return None
     roles = section.get("roles") if isinstance(section.get("roles"), dict) else {}
     gates = section.get("gates") if isinstance(section.get("gates"), dict) else {}
