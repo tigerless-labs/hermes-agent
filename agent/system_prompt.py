@@ -830,6 +830,10 @@ def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str
     """Assemble the full prompt; cached on ``agent._cached_system_prompt`` and
     only rebuilt after compression.  Tiers are ordered stable -> context ->
     volatile so implicit longest-prefix caches keep the unchanged scaffold."""
+    profile_prompt = getattr(agent, "_profile_system_prompt", None)  # Lara fork: an agent profile replaces it whole
+    if isinstance(profile_prompt, str) and profile_prompt:
+        agent._cached_system_prompt_static = profile_prompt
+        return profile_prompt
     parts = build_system_prompt_parts(agent, system_message=system_message)
     agent._cached_system_prompt_static = parts["stable"]
     # Surface context-file truncation warnings in chat, not only in logs.
