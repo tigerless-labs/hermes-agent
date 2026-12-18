@@ -37,6 +37,7 @@ from tools.delegate_tool_config import (
 )
 from tools.delegate_tool_dispatch import _Batch, _announce_batch, _capture_origin, _run_batch
 from tools.delegate_tool_models import child_model, unlisted_model, with_model_choice
+from tools.delegate_tool_profiles import fill_profile_schemas, refused_profile, task_profile, with_profile_choice
 from tools.delegate_tool_progress import (
     DelegateEvent, SUBAGENT_FAILURE_STATUSES, _batch_prefix, _build_child_progress_callback,
     _build_child_system_prompt, _clean_error_text, _emit_parent_console, _quiet, _resolve_workspace_hint,
@@ -413,10 +414,28 @@ def _credential_overrides(creds: dict[str, Any], routing_cfg: dict[str, Any]) ->
     }
 
 
+def _build_profile_child(index, task, profile, context, settings, routing_cfg, *, max_iterations, task_count,
+                         parent_agent):
+    """A child running as a speaker profile: built on the profile's role route, then given the profile's prompt and
+    whitelist (agent.agent_profiles)."""
+    from agent.agent_profiles import apply_profile, role_route
+    route = role_route(profile.model_role, settings.roles, routing_cfg)
+    route_creds = _resolve_delegation_credentials(route, parent_agent)
+    child = _build_child_preserving_parent_tools(
+        task_index=index, goal=task["goal"], context=context, toolsets=None, model=route_creds["model"],
+        max_iterations=max_iterations, task_count=task_count, parent_agent=parent_agent, role="leaf",
+        **_credential_overrides(route_creds, route),
+    )
+    apply_profile(child, profile, goal=task["goal"], context=context, gates=settings.gates,
+                  reasoning_effort=route.get("reasoning_effort"))
+    return child
+
+
 def _build_children(
     task_list: list[dict[str, Any]], task_schemas: list[Optional[dict[str, Any]]], creds: dict[str, Any], *,
     top_role: str, max_iterations: int, parent_agent, routing_cfg: dict[str, Any],
     live_deleg_id: Optional[str], live_writers: list, task_images: Optional[list[Optional[list[str]]]] = None,
+    profiles: Optional[tuple] = None,
 ) -> tuple[list[tuple], Optional[str]]:
     """Build every child on the main thread (construction is not thread-safe);
     ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure."""
@@ -429,13 +448,20 @@ def _build_children(
         _child_context = t.get("context")
         if _task_schema is not None:
             _child_context = append_output_contract(_child_context, _task_schema)
+        _profile = task_profile(t, profiles[1]) if profiles else None
         try:
-            child = _build_child_preserving_parent_tools(
-                task_index=i, goal=t["goal"], context=_child_context,
-                toolsets=None,  # always inherit the parent's toolsets
-                model=child_model(t, routing_cfg, creds["model"]), max_iterations=max_iterations, task_count=len(task_list),
-                parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role), **overrides,
-            )
+            if _profile is not None:
+                child = _build_profile_child(i, t, _profile, _child_context, profiles[0], routing_cfg,
+                                             max_iterations=max_iterations, task_count=len(task_list),
+                                             parent_agent=parent_agent)
+            else:
+                child = _build_child_preserving_parent_tools(
+                    task_index=i, goal=t["goal"], context=_child_context,
+                    toolsets=None,  # always inherit the parent's toolsets
+                    model=child_model(t, routing_cfg, creds["model"]), max_iterations=max_iterations,
+                    task_count=len(task_list), parent_agent=parent_agent,
+                    role=_normalize_role(t.get("role") or top_role), **overrides,
+                )
         except ValueError as exc:
             return [], str(exc)
         if _task_schema is not None:
@@ -545,7 +571,11 @@ def delegate_task(
     task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
     if not err:
         err = unlisted_model(task_list, routing_cfg)
+    profile_settings, profiles = _profiles()
     if not err:
+        err = refused_profile(task_list, profiles)
+    if not err:
+        fill_profile_schemas(task_list, profiles)
         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
     if not err:
         task_images, err = _coerce_task_images(task_list, images)
@@ -581,6 +611,7 @@ def delegate_task(
     children, err = _build_children(
         task_list, task_schemas, creds, top_role=top_role, max_iterations=default_max_iter, parent_agent=parent_agent,
         routing_cfg=routing_cfg, live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images,
+        **({"profiles": (profile_settings, profiles)} if profiles is not None else {}),
     )
     if err:
         return tool_error(err)
@@ -687,8 +718,15 @@ def _build_dynamic_schema_overrides() -> dict:
     return {
         "description": delegate_task_description(
             _build_top_level_description(independent_completions=independent_completions)),
-        "parameters": with_model_choice(overrides_params, _load_config()),
+        "parameters": with_profile_choice(with_model_choice(overrides_params, _load_config()), _profiles()[1]),
     }
+
+
+def _profiles():
+    """``(settings, loaded profiles)`` when agent profiles are on, else ``(None, None)``."""
+    from agent.agent_profiles import load_configured
+    settings, loaded = load_configured()
+    return (settings, loaded) if settings is not None else (None, None)
 
 def _p(type_: str, description: str, **extra) -> dict:
     return {"type": type_, **extra, "description": description}
