@@ -173,6 +173,14 @@ def test_redteam_the_run_step_refuses_anything_but_a_none_profile_before_any_mod
     assert proc.returncode == 2 and requests == [] and not result.exists()
 
 
+def test_a_speaker_profile_with_built_in_tools_loads_and_is_refused_for_its_identity(tmp_path):
+    with FakeLLMServer([Text("x")], default_text="x") as srv:
+        home = _home(tmp_path, srv.base_url)
+        proc, _ = _run_step(home, "greeter", PERSON)
+    status = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert status["status"] == "refused" and "declares identity 'speaker'" in status["reason"]
+
+
 @pytest.mark.parametrize("person", ["../U0PERSONA1", "U0PERSONA1/../x", "U0 PERSONA1", "", "U0PERSONA1\n"])
 def test_redteam_a_person_id_with_path_or_control_characters_is_refused(tmp_path, person):
     with FakeLLMServer([Text("x")], default_text="x") as srv:

@@ -41,9 +41,11 @@ def _arguments(argv: Optional[list[str]]) -> argparse.Namespace:
 
 def _profile(profile_id: str):
     from agent.agent_profiles import NO_IDENTITY, load_profiles, load_settings, known_tool_names
+    from tools.registry import discover_builtin_tools
     current = load_settings()
     if current is None:
         raise Refused("agent profiles are off (agent_profiles.dir is not set)")
+    discover_builtin_tools()
     loaded = load_profiles(current.directory, known_tools=known_tool_names(), roles=current.roles)
     profile = loaded.profiles.get(profile_id)
     if profile is None:
