@@ -47,6 +47,12 @@ def advisor_tool(config: Optional[dict]) -> Optional[dict[str, Any]]:
     return tool
 
 
+def advisor_withheld(agent: Any) -> bool:
+    """The advisor rides only on the main conversation: a delegated child or an agent running a profile (whose tools
+    are its whitelist alone, agent.agent_profiles) goes without it."""
+    return getattr(agent, "_delegate_depth", 0) > 0 or getattr(agent, "_agent_profile_id", None) is not None
+
+
 def nudge_turn(config: Optional[dict]) -> int:
     """The assistant turn before which an executor that has not consulted the advisor is nudged; 0 = never."""
     return int(((config or {}).get("advisor") or {}).get("nudge_turn") or 0)

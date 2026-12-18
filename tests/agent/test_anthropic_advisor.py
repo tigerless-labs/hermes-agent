@@ -173,6 +173,26 @@ def test_redteam_a_delegated_child_carries_no_advisor_whatever_model_it_runs_on(
     assert advisor.ADVISOR_BETA not in betas(kwargs)
 
 
+def _profile_agent():
+    from agent.agent_profiles import AgentProfile, apply_profile
+    agent = _agent(model="claude-opus-5-5")
+    profile = AgentProfile(id="topics", name="Topics", description="Lists topics.", identity="none", model_role="quick",
+                           tools=("read_file",), gated_tools=(), prompt=("Placeholder.",))
+    apply_profile(agent, profile, goal="List the topics.", context=None, gates={})
+    return agent
+
+
+def test_redteam_an_agent_running_a_profile_carries_no_advisor_beside_its_whitelist(monkeypatch):
+    from agent import chat_completion_helpers
+    from agent.anthropic_token_count import request_fields
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: CONFIG)
+    agent = _profile_agent()
+    messages = [{"role": "user", "content": "List the topics."}]
+    kwargs = chat_completion_helpers._build_anthropic_kwargs(agent, messages, agent.tools, None, {})
+    assert advisor.advisor_in(kwargs) is None and advisor.ADVISOR_BETA not in betas(kwargs)
+    assert all(tool.get("name") != advisor.ADVISOR_TOOL_NAME for tool in request_fields(agent, messages, agent.tools).get("tools", []))
+
+
 def test_the_advisor_usage_a_stream_reported_is_carried_onto_the_final_message():
     iterations = [{"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 3060, "output_tokens": 751}]
     final = SimpleNamespace(usage=SimpleNamespace(input_tokens=10, output_tokens=5))

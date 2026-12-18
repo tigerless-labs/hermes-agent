@@ -36,13 +36,13 @@ def request_fields(agent: Any, api_messages: list[dict[str, Any]],
         base_url=getattr(agent, "_anthropic_base_url", None),
         drop_context_1m_beta=bool(getattr(agent, "_oauth_1m_beta_disabled", False)),
     )
-    from agent.anthropic_advisor import advisor_tool, apply_advisor, nudge_turn
+    from agent.anthropic_advisor import advisor_tool, advisor_withheld, apply_advisor, nudge_turn
     from hermes_cli.config import load_config_readonly
 
     config = load_config_readonly()
     apply_advisor(request, model=agent.model, base_url=getattr(agent, "_anthropic_base_url", None),
                   is_oauth=bool(agent._is_anthropic_oauth), tool=advisor_tool(config), nudge_turn=nudge_turn(config),
-                  delegated=getattr(agent, "_delegate_depth", 0) > 0)
+                  delegated=advisor_withheld(agent))
     return {key: request[key] for key in COUNTED_FIELDS if request.get(key) is not None}
 
 
