@@ -5,6 +5,7 @@ result replays exactly, and transports without tool search fall back to appendin
 loaded to the end of the tool array."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -309,3 +310,97 @@ def test_the_responses_interface_gets_the_declarations_untouched(monkeypatch):
     monkeypatch.setattr(helpers, "_prompt_cache_scope_for_agent", lambda agent: "scope")
     helpers._build_api_kwargs_for_mode(SimpleNamespace(api_mode="codex_responses", tools=TOOLS), _history())
     assert sent["tools"] is TOOLS
+
+
+# OpenAI's Responses API shows a namespace by its name and description only, and turns a function declared without
+# ``strict`` into a strict one (every property required, so the model fills optional fields with empty values).
+# evidence: tigerless-agent experiments/openai-tool-search.
+
+OPENAI_URL = "https://api.openai.com/v1"
+META_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "responses_tool_search_meta_request.json"
+NOTES = {"unknown": ["notes.nope"], "platforms": {"notes": "Notes as this person."}}
+
+
+def _build_openai(messages, tools=TOOLS, base_url=OPENAI_URL):
+    transport = ResponsesApiTransport()
+    return transport, transport.build_kwargs(model="gpt-6.2-sol", messages=messages, tools=tools,
+                                             base_url=base_url, session_id="s1")
+
+
+def _deferred_functions(tools):
+    for tool in tools:
+        if tool.get("type") == "namespace":
+            yield from tool["tools"]
+        elif tool.get("defer_loading") is True:
+            yield tool
+
+
+def _answer(found=None, **rest):
+    return json.dumps({"tools": found if found is not None else [_full("notes__read_note")], **rest})
+
+
+@pytest.mark.parametrize("base_url", [OPENAI_URL, "https://chatgpt.com/backend-api/codex"])
+def test_on_openai_the_search_lists_every_loadable_name_as_plain_loading_does(base_url):
+    _, kwargs = _build_openai([{"role": "user", "content": "hi"}], base_url=base_url)
+    search, = _by_type(kwargs["tools"], "tool_search")
+    plain_search, = [tool for tool in plain_tools(TOOLS, []) if tool["function"]["name"] == SEARCH]
+    assert search["description"] == plain_search["function"]["description"]
+    assert all(name in search["description"] for name in ("notes__read_note", "notes__list_notes", "loose_tool"))
+
+
+def test_on_openai_every_deferred_and_loaded_function_is_declared_not_strict():
+    _, kwargs = _build_openai(_history())
+    declared = list(_deferred_functions(kwargs["tools"]))
+    output, = _by_type(kwargs["input"], "tool_search_output")
+    loaded = list(_deferred_functions(output["tools"]))
+    assert declared and loaded
+    assert all(function["strict"] is False for function in declared + loaded)
+
+
+def test_on_openai_the_rest_of_a_search_answer_follows_its_output_under_the_same_call():
+    _, kwargs = _build_openai(_history(search_result=_answer(**NOTES)))
+    items = kwargs["input"]
+    call, = _by_type(items, "tool_search_call")
+    output, = _by_type(items, "tool_search_output")
+    note, = [item for item in _by_type(items, "function_call_output") if item["call_id"] == call["call_id"]]
+    assert items.index(output) + 1 == items.index(note)
+    assert json.loads(note["output"]) == NOTES
+
+
+def test_on_openai_a_search_that_loaded_nothing_still_says_why():
+    _, kwargs = _build_openai(_history(search_result=_answer(found=[], unknown=["notes.nope"])))
+    output, = _by_type(kwargs["input"], "tool_search_output")
+    note, = [item for item in _by_type(kwargs["input"], "function_call_output") if item["call_id"] == output["call_id"]]
+    assert output["tools"] == [] and json.loads(note["output"]) == {"unknown": ["notes.nope"]}
+
+
+def test_on_openai_an_answer_of_tools_alone_adds_nothing_after_the_output():
+    _, kwargs = _build_openai(_history())
+    output, = _by_type(kwargs["input"], "tool_search_output")
+    assert not [item for item in _by_type(kwargs["input"], "function_call_output") if item["call_id"] == output["call_id"]]
+
+
+def test_on_openai_the_tool_array_stays_the_same_while_tools_load():
+    _, before = _build_openai([{"role": "user", "content": "What does note 7 say?"}])
+    _, after = _build_openai(_history(search_result=_answer(**NOTES)))
+    assert before["tools"] == after["tools"] and before["prompt_cache_key"] == after["prompt_cache_key"]
+
+
+def test_on_openai_the_built_request_passes_preflight_unchanged():
+    transport, kwargs = _build_openai(_history(search_result=_answer(**NOTES)))
+    checked = transport.preflight_kwargs(kwargs)
+    assert checked["tools"] == kwargs["tools"] and checked["input"] == kwargs["input"]
+
+
+def test_redteam_on_openai_the_answer_reaches_the_model_only_as_a_tool_result():
+    _, kwargs = _build_openai(_history(search_result=_answer(**NOTES, tools_note="x")))
+    roles = {item.get("role") for item in kwargs["input"] if item.get("type") == "message" or "role" in item}
+    assert roles <= {"user", "assistant"}
+    output, = _by_type(kwargs["input"], "tool_search_output")
+    note, = [item for item in _by_type(kwargs["input"], "function_call_output") if item["call_id"] == output["call_id"]]
+    assert "tools" not in json.loads(note["output"])
+
+
+def test_meta_requests_stay_byte_for_byte():
+    _, kwargs = _build(_history(search_result=_answer(**NOTES)))
+    assert json.dumps(kwargs, ensure_ascii=False) == META_FIXTURE.read_text().strip()

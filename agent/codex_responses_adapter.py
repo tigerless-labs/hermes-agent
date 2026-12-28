@@ -639,8 +639,10 @@ def _tool_output_items(
     output_value: Any = (_chat_content_to_responses_parts(tool_content) or "") if is_parts else str(tool_content or "")
     wire_call_id = wire_ids.for_output(call_id) if wire_ids else _clamp_responses_call_id(call_id)
     if tool_wire is not None and wire_call_id in search_call_ids:
-        return [{"type": "tool_search_output", "call_id": wire_call_id, "execution": CLIENT_EXECUTION,
-                 "status": "completed", "tools": tool_wire.found(tool_content)}]
+        found = [{"type": "tool_search_output", "call_id": wire_call_id, "execution": CLIENT_EXECUTION,
+                  "status": "completed", "tools": tool_wire.found(tool_content)}]
+        rest = tool_wire.rest_of(tool_content) if tool_wire.for_openai else ""
+        return found + ([{"type": "function_call_output", "call_id": wire_call_id, "output": rest}] if rest else [])
     return [{"type": "function_call_output", "call_id": wire_call_id, "output": output_value}]
 
 
@@ -1047,7 +1049,10 @@ def _preflight_tool(tool: Any, idx: int) -> dict[str, Any]:
         deferred: Dict[str, Any] = {"type": "function", "name": name.strip()}
         if _nonblank(tool.get("description")):
             deferred["description"] = tool["description"]
-        return {**deferred, "parameters": parameters, "defer_loading": True}
+        deferred["parameters"] = parameters
+        if isinstance(tool.get("strict"), bool):
+            deferred["strict"] = tool["strict"]
+        return {**deferred, "defer_loading": True}
     return {
         "type": "function", "name": name.strip(), "description": _str_or_empty(tool.get("description", "")),
         "strict": bool(tool.get("strict", False)), "parameters": parameters,

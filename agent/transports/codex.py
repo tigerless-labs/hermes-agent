@@ -175,6 +175,18 @@ def _xai_prefers_native_web_search() -> bool:
         return True
 
 
+def _is_openai_responses(params: dict[str, Any]) -> bool:
+    from utils import base_url_hostname
+
+    return base_url_hostname(str(params.get("base_url") or "")).lower() in _OPENAI_RESPONSES_HOSTS
+
+
+def _wire_declarations(tool_wire: Any, tools: Optional[list[dict[str, Any]]]) -> Optional[list[dict[str, Any]]]:
+    from agent.codex_responses_adapter import _responses_function_tools
+
+    return tool_wire.declarations(tools or [], _responses_function_tools) or None
+
+
 def _reserves_tool_search(params: dict[str, Any], is_xai_responses: bool) -> bool:
     """True when the Responses endpoint owns the ``tool_search`` namespace (xAI, OpenAI, ChatGPT Codex)."""
     if is_xai_responses or params.get("is_codex_backend") is True:
@@ -753,11 +765,12 @@ class ResponsesApiTransport(ProviderTransport):
 
         reasoning_effort, reasoning_enabled = _resolve_reasoning(model, params)
         from agent.responses_tool_search import ToolWire, plain_tools
-        tool_wire = ToolWire.of(tools)
+        tool_wire = ToolWire.of(tools, for_openai=is_codex_backend or _is_openai_responses(params))
         if not tool_wire.native:
             tools, tool_wire = plain_tools(tools, payload_messages), None
         response_tools, wire_aliases = _alias_wire_tools(
-            self.convert_tools(tools), params, is_xai_responses, is_codex_backend,
+            _wire_declarations(tool_wire, tools) if tool_wire else self.convert_tools(tools),
+            params, is_xai_responses, is_codex_backend,
         )
         self._last_wire_aliases = {**(tool_wire.aliases() if tool_wire else {}), **wire_aliases}
 

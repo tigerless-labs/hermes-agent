@@ -12,6 +12,11 @@ On the Responses API the declarations never change while tools load, so the cach
 a search goes out as ``tool_search_call`` / ``tool_search_output`` items rebuilt from history.
 Anywhere else (``plain_tools``) deferred tools stay off the wire until a search in history loaded
 them; their definitions then append at the end of the tool array, in the order they first loaded.
+
+OpenAI's Responses API (``for_openai``) shows a namespace by its name and description only and makes a function
+declared without ``strict`` strict, so every property is required: there the search's description lists what can load
+as plain loading does, deferred and loaded functions say ``strict: false``, and whatever a search answered besides the
+definitions follows its ``tool_search_output`` as a ``function_call_output`` under the same call id.
 """
 
 from __future__ import annotations
@@ -91,9 +96,10 @@ class ToolWire:
     search: Optional[str] = None
     deferred: Mapping[str, Deferred] = field(default_factory=dict)
     namespaces: Mapping[str, str] = field(default_factory=dict)
+    for_openai: bool = False
 
     @classmethod
-    def of(cls, tools: Optional[Iterable[Any]]) -> "ToolWire":
+    def of(cls, tools: Optional[Iterable[Any]], *, for_openai: bool = False) -> "ToolWire":
         search, deferred, namespaces = None, {}, {}
         taken: set = set()
         for function in filter(None, map(_function_of, tools or [])):
@@ -112,7 +118,7 @@ class ToolWire:
                 parameters = function.get("parameters")
                 deferred[name] = Deferred(name, wire, namespace_name,
                                           parameters if isinstance(parameters, dict) else {"type": "object"})
-        return cls(search, deferred, namespaces)
+        return cls(search, deferred, namespaces, for_openai)
 
     @property
     def native(self) -> bool:
@@ -145,8 +151,11 @@ class ToolWire:
                 continue
             name = function["name"]
             if self.is_search(name):
+                description = function.get("description") or ""
+                if self.for_openai:
+                    description = "\n\n".join(filter(None, [description, self.loadable_listing()]))
                 declared.append({"type": "tool_search", "execution": CLIENT_EXECUTION,
-                                 "description": function.get("description") or "",
+                                 "description": description,
                                  "parameters": function.get("parameters") or {"type": "object", "properties": {}}})
             elif name in self.deferred:
                 self._place(self.deferred[name], function.get("description"), declared, groups)
@@ -162,6 +171,15 @@ class ToolWire:
             tool = self.deferred[definition["name"]]
             self._place(tool, definition.get("description"), loaded, groups, definition.get("parameters"))
         return loaded
+
+    def rest_of(self, result: Any) -> str:
+        """What a search answered besides the definitions, as JSON; empty when there is nothing else."""
+        try:
+            parsed = json.loads(_text_of(result))
+        except (TypeError, ValueError):
+            return ""
+        rest = {key: value for key, value in parsed.items() if key != "tools"} if isinstance(parsed, dict) else {}
+        return json.dumps(rest, ensure_ascii=False) if rest else ""
 
     def loaded_in(self, messages: Iterable[Any]) -> List[Dict[str, Any]]:
         """Definitions the search tool returned in ``messages``, first load of each name only."""
@@ -187,6 +205,8 @@ class ToolWire:
         if isinstance(description, str) and description:
             function["description"] = description
         function["parameters"] = parameters if isinstance(parameters, dict) else tool.parameters
+        if self.for_openai:
+            function["strict"] = False
         function[DEFER_MARK] = True
         if tool.namespace is None:
             into.append(function)
