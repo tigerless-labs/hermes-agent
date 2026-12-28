@@ -319,6 +319,11 @@ def mark_failed(obligation_id: str, error: str = "") -> None:
     _update_state(obligation_id, "failed", error=error)
 
 
+def mark_abandoned(obligation_id: str, error: str = "") -> None:
+    """The reply is given up on: the chat was told it did not go out, so it is never redelivered."""
+    _update_state(obligation_id, "abandoned", error)
+
+
 def release_runtime_claim(obligation_id: str, error: str = "") -> bool:
     """Return an unsent runtime claim to ``failed`` without spending an attempt.
 

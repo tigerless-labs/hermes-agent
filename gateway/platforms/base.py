@@ -115,6 +115,8 @@ DEFAULT_BUSY_TEXT_HARD_CAP_SECONDS = 1.0
 # Outbound ``metadata`` key: a caller's tag for the message it sends or edits. A platform that can mark a message
 # with it does (Slack: the first block's ``block_id``), so the caller can tell its own messages apart later.
 MESSAGE_TAG = "message_tag"
+# Send metadata: the caller announces an undelivered final reply itself, so the generic retry notice stays out.
+UNDELIVERED_REPLY_NOTICE_FOLLOWS = "undelivered_reply_notice_follows"
 
 
 def _thread_metadata_for_source(source, reply_to_message_id: str | None = None) -> dict | None:
@@ -3883,6 +3885,8 @@ class BasePlatformAdapter(ABC):
                     )
                     return result
                 logger.error("[%s] Failed to deliver response after %d retries: %s", self.name, max_retries, error_str)
+                if isinstance(metadata, dict) and metadata.get(UNDELIVERED_REPLY_NOTICE_FOLLOWS):
+                    return result
                 # Not a diagnostic: the requested result itself was lost and this is its only signal.
                 notice = t("gateway.notify.delivery_failed_retry")
                 try:
@@ -4524,6 +4528,7 @@ class BasePlatformAdapter(ABC):
         (an ephemeral delete must go to the same transport). ``reply_session_id`` marks an agent turn's
         reply: the sending adapter may add a plugin's final-reply blocks to its metadata."""
         delivery_adapter = self._final_delivery_adapter(event.source)
+        notice_metadata = {key: value for key, value in (metadata or {}).items() if key != "notify"}
         metadata = await delivery_adapter._final_reply_metadata(event.source, session_key, reply_session_id, metadata)
         logger.info("[%s] Sending response (%d chars) to %s", delivery_adapter.name,
                     len(text_content), event.source.chat_id)
@@ -4531,12 +4536,65 @@ class BasePlatformAdapter(ABC):
             event, session_key, text_content, delivery_adapter, is_ephemeral_response)
         if obligation_id is not None:
             await self._release_turn_marker(event)  # the ledger now owns the crash recovery
+        announces = delivery_adapter._undelivered_reply_notice(text_content) is not None
+        send_metadata = {**(metadata or {}), UNDELIVERED_REPLY_NOTICE_FOLLOWS: True} if announces else metadata
         result = await delivery_adapter._send_with_retry(
-            chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata)
+            chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=send_metadata)
         stop_reply_clock(delivery_adapter, event.source.chat_id, result)
+        if announces and delivery_adapter._undelivered_for_good(result):
+            await delivery_adapter._announce_undelivered_reply(event, session_key, text_content, notice_metadata)
+            if obligation_id is not None:
+                await self._abandon_delivery_obligation(obligation_id, result)
+            return result, delivery_adapter
         if obligation_id is not None:
             await self._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
         return result, delivery_adapter
+
+    def _undelivered_reply_notice(self, reply: str) -> Optional[str]:
+        """``extra.undelivered_reply_notice``: the line said in the chat when a final reply cannot be delivered —
+        one text, or ``{default, zh}`` picked by the reply's script (Han characters → ``zh``). None: off."""
+        extra = self.config.extra if isinstance(getattr(self.config, "extra", None), dict) else {}
+        notice = extra.get("undelivered_reply_notice")
+        if isinstance(notice, dict):
+            chinese = notice.get("zh") if re.search(r"[\u4e00-\u9fff]", reply or "") else None
+            notice = chinese or notice.get("default")
+        return str(notice) if notice else None
+
+    def _undelivered_for_good(self, result: SendResult) -> bool:
+        """A failed final send no retry or ledger redelivery is expected to fix: not a rate limit (the ledger
+        resends after the platform's wait) and not a timeout (it may have arrived)."""
+        error = result.error or ""
+        return not (result.success or result.retry_after is not None or self._is_rate_limited_error(error)
+                    or self._is_timeout_error(error))
+
+    async def _announce_undelivered_reply(
+            self, event: MessageEvent, session_key: str, reply: str, metadata: Optional[dict[str, Any]]) -> None:
+        """Say in the reply's thread that it did not go out, and append ``extra.undelivered_reply_session_note``
+        to the session after it, so the next turn knows the person has not seen it. Best-effort."""
+        notice = self._undelivered_reply_notice(reply)
+        try:
+            await self.send(chat_id=event.source.chat_id, content=notice, metadata=metadata)
+        except Exception:
+            logger.warning("[%s] Could not send the undelivered-reply notice", self.name, exc_info=True)
+        extra = self.config.extra if isinstance(getattr(self.config, "extra", None), dict) else {}
+        note = extra.get("undelivered_reply_session_note")
+        store = getattr(self, "_session_store", None)
+        if not (note and store is not None):
+            return
+        try:
+            session_id = await asyncio.to_thread(store.peek_session_id, session_key)
+            if session_id:
+                await asyncio.to_thread(store.append_to_transcript, session_id, {"role": "user", "content": str(note)})
+        except Exception:
+            logger.warning("[%s] Could not mark the undelivered reply in session %s", self.name, session_key,
+                           exc_info=True)
+
+    async def _abandon_delivery_obligation(self, obligation_id: str, result: Any) -> None:
+        try:
+            from gateway.delivery_ledger import mark_abandoned
+            await asyncio.to_thread(mark_abandoned, obligation_id, str(getattr(result, "error", "") or ""))
+        except Exception:
+            logger.debug("delivery ledger update failed", exc_info=True)
 
     async def _release_turn_marker(self, event: MessageEvent) -> None:
         """Clear the crash-recovery marker the runner handed to this delivery lifecycle
