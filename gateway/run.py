@@ -5706,9 +5706,29 @@ async def _start_gateway_start_control_socket(runner):
     return _control_server
 
 
+def _cron_ticker_enabled() -> bool:
+    """``cron.ticker: false`` (a YAML boolean, nothing else) starts no cron trigger in this gateway:
+    for deployments whose scheduled work arrives from elsewhere. Unset or any other value: as upstream."""
+    return cfg_get(_load_gateway_config(), "cron", "ticker", default=True) is not False
+
+
+def _start_gateway_housekeeping_thread(runner, cron_stop: threading.Event, cron_provider, cron_thread):
+    housekeeping_thread = threading.Thread(
+        target=_start_gateway_housekeeping, args=(cron_stop,),
+        kwargs={"adapters": runner.adapters, "loop": asyncio.get_running_loop(),
+                "cron_provider": cron_provider, "runner": runner, "cron_thread": cron_thread},
+        daemon=True, name="gateway-housekeeping")
+    housekeeping_thread.start()
+    return housekeeping_thread
+
+
 def _start_gateway_start_cron_and_housekeeping(runner):
     """Start the cron scheduler thread + gateway housekeeping thread; returns
     ``(cron_stop, cron_provider, cron_thread, housekeeping_thread)``."""
+    if not _cron_ticker_enabled():
+        cron_stop = threading.Event()
+        logger.info("Cron ticker off (cron.ticker: false): no scheduled job fires from this gateway")
+        return cron_stop, None, None, _start_gateway_housekeeping_thread(runner, cron_stop, None, None)
     # The event loop is passed so cron delivery can use live adapters (E2EE support).
     from cron.scheduler_provider import (
         InProcessCronScheduler, resolve_cron_scheduler, scheduler_for_profile_mode)
@@ -5811,7 +5831,8 @@ async def _start_gateway_shutdown_tail(
     # message was silently dropped (#58818). Awaiting keeps the loop alive so the in-flight delivery
     # finishes before we tear down.
     cron_stop.set()
-    _stop_cron_provider(cron_provider)
+    if cron_provider is not None:
+        _stop_cron_provider(cron_provider)
     if not await _await_thread_exit(cron_thread, timeout=_CRON_SHUTDOWN_DRAIN_TIMEOUT):
         logger.warning("Cron ticker did not exit within %.0fs of shutdown — an in-flight "
                        "delivery may have been dropped.", _CRON_SHUTDOWN_DRAIN_TIMEOUT)
