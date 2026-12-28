@@ -3187,6 +3187,39 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
                 client_fn, "chat_postMessage", kwargs, "send")
         return last_result
 
+    async def _send_plain_fallback(
+            self, chat_id: str, content: str, *, reply_to: Optional[str], metadata: Any) -> SendResult:
+        """``extra.plain_fallback_whole_text``: the last-resort send posts the whole reply as text only, split to
+        ``MAX_MESSAGE_LENGTH``, with no blocks; otherwise upstream's (a 3500-char head through ``send``)."""
+        if not self._extra_flag("plain_fallback_whole_text"):
+            return await super()._send_plain_fallback(chat_id, content, reply_to=reply_to, metadata=metadata)
+        blocked = self._outbound_blocked(chat_id, "outbound plain-text fallback to")
+        if blocked:
+            return blocked
+        chat_id = await self._dm_target(chat_id, metadata)
+        team_id = self._metadata_team_id(metadata)
+        thread_ts = self._resolve_thread_ts(reply_to, metadata)
+        line_metadata = self._line_metadata(self._send_line_owner(chat_id, thread_ts, metadata))
+        posted = None
+        try:
+            for chunk in self._format_chunks(content):
+                kwargs = {"channel": chat_id, "text": chunk, "mrkdwn": True, **_slack_unfurl_kwargs(self.config.extra)}
+                if line_metadata:
+                    kwargs["metadata"] = line_metadata
+                if thread_ts:
+                    kwargs["thread_ts"] = thread_ts
+                posted = await self._get_client(chat_id, team_id=team_id).chat_postMessage(**kwargs)
+        except Exception as e:
+            await self._clear_thread_status_quietly(chat_id, metadata)
+            logger.error("[Slack] Plain-text fallback failed: %s", e)
+            return SendResult(success=False, error=str(e),
+                              raw_response={"partial_overflow": True} if posted is not None else None)
+        if thread_ts:
+            await self.stop_typing(chat_id, metadata=metadata)
+        sent_ts = posted.get("ts") if posted else None
+        self._remember_sent(team_id, sent_ts, thread_ts, answer=bool((metadata or {}).get("notify")))
+        return SendResult(success=True, message_id=sent_ts, raw_response=posted)
+
     @staticmethod
     def _retry_after_from_exc(e: BaseException) -> Optional[float]:
         """``Retry-After`` (seconds or HTTP-date) from an SDK error response, else None."""
@@ -4075,7 +4108,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
     def _is_block_payload_rejection(error: BaseException) -> bool:
         """Errors recoverable by retrying without ``blocks`` (an enhancement over ``text``, so a
         rejected/oversized payload must not drop the whole response)."""
-        recoverable_codes = {"invalid_blocks", "msg_too_long", "too_many_blocks"}
+        recoverable_codes = {"invalid_blocks", "msg_too_long", "too_many_blocks", "msg_blocks_too_long"}
         response_get = getattr(getattr(error, "response", None), "get", None)
         if callable(response_get):
             try:
