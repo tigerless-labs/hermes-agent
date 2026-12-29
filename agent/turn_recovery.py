@@ -1132,7 +1132,7 @@ def max_retries_exhausted_result(
     # Result/guidance helpers stay in the loop module (tests import + patch them there).
     from agent.conversation_loop import (
         _billing_block_dict, _billing_or_entitlement_message, _billing_terminal_label,
-        _print_billing_or_entitlement_guidance,
+        _print_billing_or_entitlement_guidance, _said_by_plugin,
     )
 
     agent._flush_status_buffer()
@@ -1208,6 +1208,7 @@ def max_retries_exhausted_result(
         _billing_block = _billing_block_dict(
             provider, base_url, model, _billing_guidance, unverified=_billing_unverified
         )
+        _final_response = _said_by_plugin(classified) or _final_response
     else:
         # Every surface reads final_response (the 💡 lines above are CLI-only), so the chat
         # text carries the plain what-happened + next step itself.
