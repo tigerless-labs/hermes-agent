@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from agent.conversation_loop import _billing_failure_result
 from agent.error_classifier import FailoverReason, classify_api_error
-from agent.turn_recovery import max_retries_exhausted_result
+from agent.turn_recovery import max_retries_exhausted_result, nonretryable_client_error_result
 
 REFUSAL = "this company's allowance for the period is used up"
 SAID = "Lara's usage allowance for your company is used up for this period. It resets on January 1."
@@ -48,6 +48,28 @@ def _exhausted_result(classified) -> dict:
         agent, _refused(), classified, attempts=3, is_rate_limited=False, error_msg=REFUSAL, api_kwargs=None,
         api_messages=[], messages=[], conversation_history=[], api_call_count=3, approx_tokens=10,
         provider="anthropic", base_url="https://api.anthropic.com", model="claude-test-1")
+
+
+def _refused_at_once(classified) -> tuple[dict, MagicMock]:
+    agent = MagicMock()
+    agent._summarize_api_error.return_value = "HTTP 402: " + REFUSAL
+    result = nonretryable_client_error_result(
+        agent, _refused(), classified, status_code=402, api_kwargs=None, api_messages=[], messages=[],
+        conversation_history=[], api_call_count=1, approx_tokens=10, provider="anthropic",
+        base_url="https://api.anthropic.com", model="claude-test-1")
+    return result, agent
+
+
+def test_a_refusal_at_once_says_only_the_plugin_s_sentence_and_posts_no_provider_status():
+    result, agent = _refused_at_once(_classified([_said_instead()]))
+    assert result["final_response"] == SAID
+    agent._emit_diagnostic_status.assert_not_called()
+
+
+def test_without_a_sentence_from_a_plugin_a_refusal_at_once_posts_the_provider_status_as_before():
+    result, agent = _refused_at_once(_classified([]))
+    assert "claude.ai/settings/usage" in result["final_response"]
+    agent._emit_diagnostic_status.assert_called_once()
 
 
 def test_the_plugin_s_sentence_is_the_whole_reply_on_both_billing_paths():
