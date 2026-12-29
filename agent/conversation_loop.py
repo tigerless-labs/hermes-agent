@@ -581,6 +581,12 @@ def _billing_or_entitlement_message(
     ])
 
 
+def _said_by_plugin(classified) -> Optional[str]:
+    """The sentence a classifying plugin gave the person in place of the billing guidance, if any."""
+    said = (getattr(classified, "error_context", None) or {}).get("said_to_person")
+    return said.strip() if isinstance(said, str) and said.strip() else None
+
+
 def _billing_block_dict(provider, base_url, model, message="", *, unverified: bool = False) -> Optional[dict]:
     """Best-effort structured billing descriptor (None if billing_links is unavailable)."""
     try:
@@ -619,6 +625,7 @@ def _billing_failure_result(
             unverified=unverified,
         )
     final = _billing_terminal_label(summary, unverified) + (f"\n\n{guidance}" if guidance else "")
+    final = _said_by_plugin(classified) or final
     return {
         "final_response": final, "messages": messages, "api_calls": api_call_count,
         "completed": False, "failed": True, "error": summary,
