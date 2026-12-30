@@ -3,8 +3,9 @@
 A reply ``thread_reply_judgement`` lets go unanswered starts its sender's judging turn on arrival, marked
 ``SessionSource.unaddressed`` and with no reaction on it. While a turn runs in the sender's own line it waits for
 that turn to end instead of being steered in, which would hand over its bare text, unmarked: the newest waiting
-message is then admitted as the turn, the earlier ones left unread in the thread context. Waiting messages live
-in memory only.
+message is then admitted as the turn, the earlier ones left unread in the thread context. A message that must be
+answered takes the place of its sender's judging turn that has not begun any work. Waiting messages live in
+memory only.
 """
 from __future__ import annotations
 
@@ -37,6 +38,7 @@ class JudgingTurnsMixin:
         self._judging_tasks: dict[str, asyncio.Task] = {}
         self._judging_admitting: dict[Any, dict] = {}
         self._judging_entering: set[str] = set()
+        self._judging_running: dict[str, _Waiting] = {}
         self._judging_unread: dict[Any, frozenset] = {}
 
     def _judging_ready(self) -> None:
@@ -63,16 +65,22 @@ class JudgingTurnsMixin:
         self._judging_ready()
         return self._workspace_message_marker(team_id, ts) in self._judging_admitting
 
-    def _unaddressed_mark(self, reply_expected: Any, *, in_shared_thread: bool) -> Optional[bool]:
-        """``SessionSource.unaddressed``: True for every thread turn that may stay unanswered, else None."""
-        return True if in_shared_thread and reply_expected is False and self._judging_turns_on() else None
+    def _mark_unaddressed(self, event: Any, *, in_shared_thread: bool) -> None:
+        """Sets ``SessionSource.unaddressed`` on every thread turn that may stay unanswered."""
+        source = event.source
+        source.unaddressed = (
+            True if in_shared_thread and event.reply_expected is False and self._judging_turns_on() else None)
+        line = self._source_session_key(source)
+        if source.unaddressed and not self._line_at_work(line):
+            self._judging_running[line] = _Waiting({}, None, str(event.message_id or ""), str(source.scope_id or ""))
 
     async def _judging_turn_taken(
             self, event: dict, payload: Optional[dict], *, team_id: str, channel_id: str, thread_ts: str,
             user_id: str, ts: str, is_dm: bool, in_shared_thread: bool, addressed: bool, routing_text: str,
             bot_uid: Optional[str]) -> bool:
-        """True when ``event`` is judged in a turn of its own; one that must be answered, or that answers
-        the question the running turn asked, goes on."""
+        """True when ``event`` was handed on from here: judged in a turn of its own, or, when it must be
+        answered and its sender's line is free or only judging, admitted with their unanswered messages unread
+        in its thread context. False sends it on: a command, or one for the turn at work in the line."""
         if self._judging_admits(team_id, ts, event):
             return False
         if not (self._judging_turns_on() and in_shared_thread and user_id and ts and thread_ts):
@@ -90,17 +98,56 @@ class JudgingTurnsMixin:
                 return False
             self._judge_when_free(line, _Waiting(event, payload, ts, team_id))
             return True
-        if not self._line_busy(line):
-            self._note_judging_unread(
-                self._workspace_message_marker(team_id, ts), [w.ts for w in self._judging_waits.pop(line, [])])
-        return False
+        if self._reads_as_command(routing_text, bot_uid):
+            return False
+        while line in self._judging_entering:
+            await asyncio.sleep(_LET_THROUGH_CHECK_SECONDS)
+        self._judging_entering.add(line)
+        try:
+            unread = await self._judging_turn_gives_way(line, team_id, channel_id, thread_ts, user_id, is_dm=is_dm)
+            if self._line_at_work(line):
+                return False
+            unread += [w.ts for w in self._judging_waits.pop(line, [])]
+            self._note_judging_unread(self._workspace_message_marker(team_id, ts), unread)
+            await self._admit_waiting(line, _Waiting(event, payload, ts, team_id))
+            return True
+        finally:
+            self._judging_entering.discard(line)
+
+    @staticmethod
+    def _reads_as_command(text: str, bot_uid: Optional[str]) -> bool:
+        return text.replace(f"<@{bot_uid}>", "").strip().startswith(("/", "!"))
+
+    def _line_at_work(self, line: str) -> bool:
+        return line in self._active_sessions
+
+    async def _judging_turn_gives_way(self, line: str, team_id: str, channel_id: str, thread_ts: str, user_id: str,
+                                      *, is_dm: bool) -> list[str]:
+        """Stops the line's judging turn that has called no tool and has no background work out, and returns
+        the messages it was judging. Steering into it would miss it: it ends with its first model call."""
+        judging = self._judging_running.get(line)
+        if judging is None or not self._line_at_work(line) or self._line_awaits_answer(line):
+            return []
+        from tools.async_delegation import has_live_for_session
+        source = self.build_source(chat_id=channel_id, chat_type="dm" if is_dm else "group", user_id=user_id,
+                                   thread_id=thread_ts, scope_id=team_id or None)
+        runner = getattr(self, "gateway_runner", None)
+        session_key_for = getattr(runner, "_session_key_for_source", None)
+        session_key = session_key_for(source) if callable(session_key_for) else line
+        agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
+        if (getattr(agent, "_api_call_count", 0) > 1 or getattr(agent, "_current_tool", None)
+                or has_live_for_session(session_key=session_key)):
+            return []
+        judged = [*self._judging_unread_for(judging.team_id, judging.ts), judging.ts]
+        await self._stop_line_turn(source, team_id, channel_id, thread_ts, user_id, reason="superseded_judging_turn")
+        return judged
 
     def _line_busy(self, line: str) -> bool:
-        return line in self._active_sessions or line in self._judging_entering
+        return self._line_at_work(line) or line in self._judging_entering
 
     def _line_awaits_answer(self, line: str) -> bool:
         """Whether the line's running turn is blocked on a question it asked (``clarify``)."""
-        if line not in self._active_sessions:
+        if not self._line_at_work(line):
             return False
         from tools.clarify_gateway import get_pending_for_session
         return get_pending_for_session(line, include_choice_prompts=True) is not None
@@ -120,16 +167,19 @@ class JudgingTurnsMixin:
         newest = waits[-1]
         self._note_judging_unread(
             self._workspace_message_marker(newest.team_id, newest.ts), [w.ts for w in waits[:-1]])
-        await self._admit_waiting(line, newest)
+        try:
+            await self._admit_waiting(line, newest)
+        except Exception:
+            logger.warning("[Slack] A thread reply could not be handed to its judging turn", exc_info=True)
 
     async def _admit_waiting(self, line: str, waiting: _Waiting) -> None:
         marker = self._workspace_message_marker(waiting.team_id, waiting.ts)
         admitted = self._judging_admitting[marker] = dict(waiting.event)
         self._judging_entering.add(line)
+        if not self._line_at_work(line):
+            self._judging_running.pop(line, None)
         try:
             await self._handle_slack_message(admitted, waiting.payload)
-        except Exception:
-            logger.warning("[Slack] A thread reply could not be handed to its judging turn", exc_info=True)
         finally:
             self._judging_admitting.pop(marker, None)
             self._judging_entering.discard(line)
@@ -205,9 +255,11 @@ class JudgingTurnsMixin:
 
     def _judging_turn_done(self, event: Any) -> None:
         self._judging_ready()
-        team_id = str(getattr(getattr(event, "source", None), "scope_id", "") or "")
-        self._judging_unread.pop(
-            self._workspace_message_marker(team_id, str(getattr(event, "message_id", "") or "")), None)
+        source = getattr(event, "source", None)
+        team_id, ts = str(getattr(source, "scope_id", "") or ""), str(getattr(event, "message_id", "") or "")
+        self._judging_unread.pop(self._workspace_message_marker(team_id, ts), None)
+        if getattr(source, "unaddressed", None) is True:
+            self._judging_running.pop(self._source_session_key(source), None)
 
     async def _drop_judging_waits(self) -> None:
         self._judging_ready()

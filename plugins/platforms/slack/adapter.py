@@ -5465,7 +5465,7 @@ class SlackAdapter(JudgingTurnsMixin, BasePlatformAdapter):
         return session_key in running or session_key in self._active_sessions or card_open
 
     async def _stop_line_turn(self, source: Any, team_id: str, channel_id: str, thread_ts: Optional[str],
-                              author: str) -> None:
+                              author: str, *, reason: str = "edited_message") -> None:
         """Stop the line's running turn as a stop command does and wait, within
         ``extra.edited_message_stop_wait_seconds``, until it and its card have ended."""
         runner = getattr(self, "gateway_runner", None)
@@ -5479,9 +5479,9 @@ class SlackAdapter(JudgingTurnsMixin, BasePlatformAdapter):
         if session_key not in running and adapter_key not in self._active_sessions:
             return
         from gateway.run import _INTERRUPT_REASON_STOP
-        logger.info("[Slack] An edit stops the turn answering it in %s", session_key)
+        logger.info("[Slack] The line's turn is stopped in %s (%s)", session_key, reason)
         await interrupt(session_key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
-                        invalidation_reason="edited_message")
+                        invalidation_reason=reason)
         deadline = time.monotonic() + self._edited_message_stop_wait_seconds()
         while (self._line_turn_busy(session_key, runner, team_id, channel_id, thread_ts, author)
                or adapter_key in self._active_sessions) and time.monotonic() < deadline:
@@ -6051,8 +6051,7 @@ class SlackAdapter(JudgingTurnsMixin, BasePlatformAdapter):
                 thread_ts=event_thread_ts, team_id=team_id, user_id=user_id, text=routing_text,
                 bot_uid=bot_uid))
         msg_event.source.event_proof = _event_proof_of(payload)
-        msg_event.source.unaddressed = self._unaddressed_mark(
-            msg_event.reply_expected, in_shared_thread=is_thread_reply and not is_one_to_one_dm)
+        self._mark_unaddressed(msg_event, in_shared_thread=is_thread_reply and not is_one_to_one_dm)
         msg_event.source.other_line_owners = await self._other_line_owners(
             channel_id, event_thread_ts if is_thread_reply else None, team_id,
             line_owner=self._thread_line_owner(channel_id, event_thread_ts, user_id, team_id, is_dm=is_dm))
