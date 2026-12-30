@@ -263,6 +263,25 @@ def test_a_line_reads_past_its_owners_earlier_waiting_messages(adapter):
 
 
 @pytest.mark.asyncio
+async def test_a_first_judging_turn_reads_what_was_said_while_it_waited(armed):
+    armed._has_active_session_for_thread.return_value = False
+    armed._fetch_thread_context.side_effect = type(armed)._fetch_thread_context.__get__(armed)
+    armed._collect_thread_root_images = AsyncMock(return_value=([], []))
+    asked = {"ts": "2.1", "user": ALICE, "text": f"<@{BOT_USER_ID}> shorten it"}
+    waiting = {"ts": "2.2", "user": BOB, "text": "back from my call"}
+    answered = {"ts": "2.3", "user": BOT_USER_ID, "bot_id": "B_SELF", "text": "Here is the short one."}
+    replies = armed._app.client.conversations_replies
+    replies.return_value = {"messages": [ROOT, BOT_REPLY, BOB_SPOKE, asked]}
+    await armed._handle_slack_message(_message(asked["text"], asked["ts"]))
+    await armed._handle_slack_message(_message(waiting["text"], waiting["ts"], user=BOB))
+    replies.return_value = {"messages": [ROOT, BOT_REPLY, BOB_SPOKE, asked, waiting, answered]}
+    await _quiet()
+    turns = {e.source.user_id: e for e in _handed(armed)}
+    assert answered["text"] not in turns[ALICE].channel_context
+    assert answered["text"] in turns[BOB].channel_context
+
+
+@pytest.mark.asyncio
 async def test_a_judging_turn_is_marked_as_one_nobody_addressed(armed):
     await armed._handle_slack_message(_message("one", "2.1"))
     await _quiet()

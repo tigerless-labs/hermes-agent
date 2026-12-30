@@ -77,9 +77,13 @@ class QuietThreadsMixin:
 
     def _quiet_unaddressed(self, team_id: str, ts: str, reply_expected: Any) -> Optional[bool]:
         """True for a held reply admitted as its sender's judging turn (``SessionSource.unaddressed``), else None."""
+        return True if reply_expected is False and self._quiet_letting_through(team_id, ts) else None
+
+    def _quiet_letting_through(self, team_id: str, ts: str) -> bool:
+        """Whether a held reply is being admitted now: its turn reads the thread anew, since the cached copy
+        may lack what was said while it waited."""
         self._quiet_ready()
-        letting_through = self._workspace_message_marker(team_id, ts) in self._quiet_releasing
-        return True if reply_expected is False and letting_through else None
+        return self._workspace_message_marker(team_id, ts) in self._quiet_releasing
 
     async def _quiet_hold_taken(
             self, event: dict, payload: Optional[dict], *, team_id: str, channel_id: str, thread_ts: str,
