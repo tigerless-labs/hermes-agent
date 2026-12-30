@@ -206,6 +206,26 @@ async def test_an_edit_that_adds_a_mention_goes_through_at_once(armed):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["edit", "quiet"])
+async def test_redteam_slack_naming_a_message_again_while_it_is_let_through_is_still_one_turn(armed, how):
+    text = f"<@{BOT_USER_ID}> one" if how == "edit" else "one"
+    waiting = _message("one", "2.1")
+
+    async def named_again(*_args, **_kwargs):
+        armed._hydrate_thread_context = AsyncMock(return_value=(None, [], []))
+        await armed._handle_slack_message(dict(waiting, type="app_mention", text=text))
+        return None, [], []
+
+    armed._hydrate_thread_context = AsyncMock(side_effect=named_again)
+    await armed._handle_slack_message(waiting)
+    if how == "edit":
+        await armed._handle_slack_message(_edit(waiting, text))
+    await _quiet()
+    (turn,) = _handed(armed)
+    assert turn.message_id == "2.1" and turn.reply_expected is (how == "edit")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["mention", "edit"])
 async def test_a_must_answer_among_waiting_replies_gets_the_usual_reactions_alone(armed, how):
     armed.config.extra["expected_reply_cues"] = True

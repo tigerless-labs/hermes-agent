@@ -5837,7 +5837,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         # the same ts must not suppress each other.
         event_ts = event.get("_slack_changed_event_ts") or event.get("ts", "")
         dedup_team_id = self._event_team_id(event, payload)
-        if event_ts and not self._quiet_released(dedup_team_id, event_ts) \
+        if event_ts and not self._quiet_released(dedup_team_id, event_ts, event) \
                 and self._dedup.is_duplicate(self._workspace_event_id(dedup_team_id, event_ts)):
             return None
         channel_id = event.get("channel", "")

@@ -41,7 +41,7 @@ class QuietThreadsMixin:
         self._quiet_session_prefix: dict[tuple, str] = {}
         self._quiet_timers: dict[tuple, asyncio.Task] = {}
         self._quiet_soon: dict[tuple, asyncio.Task] = {}
-        self._quiet_releasing: set = set()
+        self._quiet_releasing: dict[Any, dict] = {}
         self._quiet_entering: set[str] = set()
         self._quiet_unread: dict[Any, frozenset] = {}
 
@@ -69,13 +69,17 @@ class QuietThreadsMixin:
         self._quiet_ready()
         return self._quiet_unread.get(self._workspace_message_marker(team_id, ts), frozenset())
 
-    def _quiet_released(self, team_id: str, ts: str) -> bool:
+    def _quiet_released(self, team_id: str, ts: str, event: dict) -> bool:
+        """Whether ``event`` is the held copy being let through. Slack can name the same message in another
+        event meanwhile (an edit that adds a mention also sends ``app_mention``); that one stays a duplicate."""
         self._quiet_ready()
-        return self._workspace_message_marker(team_id, ts) in self._quiet_releasing
+        return self._quiet_releasing.get(self._workspace_message_marker(team_id, ts)) is event
 
     def _quiet_unaddressed(self, team_id: str, ts: str, reply_expected: Any) -> Optional[bool]:
         """True for a held reply admitted as its sender's judging turn (``SessionSource.unaddressed``), else None."""
-        return True if reply_expected is False and self._quiet_released(team_id, ts) else None
+        self._quiet_ready()
+        letting_through = self._workspace_message_marker(team_id, ts) in self._quiet_releasing
+        return True if reply_expected is False and letting_through else None
 
     async def _quiet_hold_taken(
             self, event: dict, payload: Optional[dict], *, team_id: str, channel_id: str, thread_ts: str,
@@ -84,7 +88,7 @@ class QuietThreadsMixin:
         """True when ``event`` is held; a message that goes on takes its sender's held ones along."""
         self._quiet_ready()
         marker = self._workspace_message_marker(team_id, ts)
-        if marker in self._quiet_releasing:
+        if self._quiet_released(team_id, ts, event):
             return False
         if not (self._quiet_seconds() and in_shared_thread and user_id and ts and thread_ts):
             return False
@@ -203,14 +207,14 @@ class QuietThreadsMixin:
 
     async def _admit_held(self, team_id: str, held: _Held) -> None:
         marker = self._workspace_message_marker(team_id, held.ts)
-        self._quiet_releasing.add(marker)
+        released = self._quiet_releasing[marker] = dict(held.event)
         self._quiet_entering.add(held.line)
         try:
-            await self._handle_slack_message(dict(held.event), held.payload)
+            await self._handle_slack_message(released, held.payload)
         except Exception:
             logger.warning("[Slack] A held thread reply could not be handed over", exc_info=True)
         finally:
-            self._quiet_releasing.discard(marker)
+            self._quiet_releasing.pop(marker, None)
             self._quiet_entering.discard(held.line)
 
     def _quiet_session_key(
