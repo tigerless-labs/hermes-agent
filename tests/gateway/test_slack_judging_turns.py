@@ -204,44 +204,49 @@ async def test_a_mention_on_a_free_line_takes_the_senders_waiting_ones_into_its_
 
 @pytest.fixture
 def judging(armed):
-    """Turns that run: a handed message occupies its line until the runner stops it."""
-    agents, stopped = {}, []
+    """Turns that run: a handed message occupies its line until ``ends`` ends its turn."""
+    agents = {}
 
     async def runs(event):
-        agents.setdefault(armed._source_session_key(event.source), SimpleNamespace(
-            _api_call_count=1, _current_tool=None))
-        armed._active_sessions.setdefault(armed._source_session_key(event.source), asyncio.Event())
+        line = armed._source_session_key(event.source)
+        agents.setdefault(line, SimpleNamespace(_api_call_count=1, _current_tool=None))
+        armed._active_sessions.setdefault(line, asyncio.Event())
 
-    async def interrupted(session_key, _source, **_kwargs):
-        stopped.append(session_key)
-        agents.pop(session_key, None)
-        armed._active_sessions.pop(session_key, None)
+    async def ends(event):
+        line = armed._source_session_key(event.source)
+        await armed.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+        agents.pop(line, None)
+        armed._active_sessions.pop(line, None)
 
     armed.handle_message.side_effect = runs
     armed.gateway_runner = SimpleNamespace(
         _session_db=None, _running_agents=agents, _session_key_for_source=armed._source_session_key,
-        _profile_name_for_source=lambda *_a, **_k: None, _interrupt_and_clear_session=interrupted)
-    armed.agents, armed.stopped = agents, stopped
+        _profile_name_for_source=lambda *_a, **_k: None)
+    armed.agents, armed.ends = agents, ends
     return armed
 
 
 @pytest.mark.asyncio
-async def test_a_mention_takes_the_place_of_the_senders_judging_turn(judging):
+async def test_a_mention_during_the_senders_judging_turn_gets_its_own_turn_after_it(judging):
     await judging._handle_slack_message(_message("I never know when to send it", "2.1"))
     await _settled()
     await judging._handle_slack_message(_message("same day or next?", "2.2"))
-    await judging._handle_slack_message(_message(f"<@{BOT_USER_ID}> what do you think?", "2.3"))
+    arriving = asyncio.create_task(
+        judging._handle_slack_message(_message(f"<@{BOT_USER_ID}> what do you think?", "2.3")))
     await _line_freed()
-    (judged, mention) = _handed(judging)
-    assert _is_judging(judged) and judging.stopped == [_line(judging, ALICE)]
+    (judged,) = _handed(judging)
+    await judging.ends(judged)
+    await asyncio.wait_for(arriving, 2)
+    await _line_freed()
+    (_, mention) = _handed(judging)
+    assert _is_judging(judged) and judging._judging_unread_for("", "2.3") == {"2.2"}
     assert mention.message_id == "2.3" and mention.reply_expected is True and mention.source.unaddressed is None
-    assert judging._judging_unread_for("", "2.3") == {"2.1", "2.2"}
     await judging.on_processing_start(mention)
     assert _reactions(judging, remove=False) == [("2.3", "eyes")]
 
 
 @pytest.mark.asyncio
-async def test_a_mention_sent_while_the_judging_turn_is_entering_takes_its_place(judging):
+async def test_a_mention_sent_while_the_judging_turn_is_entering_waits_for_it(judging):
     inside = asyncio.Event()
 
     async def slow(*_args, **_kwargs):
@@ -252,26 +257,28 @@ async def test_a_mention_sent_while_the_judging_turn_is_entering_takes_its_place
     with patch.object(judging, "_hydrate_thread_context", new=AsyncMock(side_effect=slow)):
         await judging._handle_slack_message(_message("one", "2.1"))
         await asyncio.wait_for(inside.wait(), 2)
-        await judging._handle_slack_message(_message(f"<@{BOT_USER_ID}> two", "2.2"))
+        arriving = asyncio.create_task(judging._handle_slack_message(_message(f"<@{BOT_USER_ID}> two", "2.2")))
+        await _line_freed()
+        (judged,) = _handed(judging)
+        await judging.ends(judged)
+        await asyncio.wait_for(arriving, 2)
     assert [(e.message_id, e.reply_expected) for e in _handed(judging)] == [("2.1", False), ("2.2", True)]
-    assert judging.stopped == [_line(judging, ALICE)]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("busy", ["a tool runs", "a tool ran", "background work", "a question is open"])
-async def test_redteam_a_mention_never_stops_a_judging_turn_at_work(judging, busy):
+@pytest.mark.parametrize("busy", ["a tool runs", "a tool ran", "a question is open"])
+async def test_a_mention_reaches_a_judging_turn_at_work(judging, busy):
     await judging._handle_slack_message(_message("pull the numbers", "2.1"))
     await _settled()
-    line = _line(judging, ALICE)
+    agent = judging.agents[_line(judging, ALICE)]
     if busy == "a tool runs":
-        judging.agents[line]._current_tool = "terminal"
+        agent._current_tool = "terminal"
     if busy == "a tool ran":
-        judging.agents[line]._api_call_count = 2
-    with patch("tools.async_delegation.has_live_for_session", return_value=busy == "background work"), \
-            patch("tools.clarify_gateway.get_pending_for_session",
-                  return_value=object() if busy == "a question is open" else None):
-        await judging._handle_slack_message(_message(f"<@{BOT_USER_ID}> March too", "2.2"))
-    assert [e.message_id for e in _handed(judging)] == ["2.1", "2.2"] and judging.stopped == []
+        agent._api_call_count = 2
+    with patch("tools.clarify_gateway.get_pending_for_session",
+               return_value=object() if busy == "a question is open" else None):
+        await asyncio.wait_for(judging._handle_slack_message(_message(f"<@{BOT_USER_ID}> March too", "2.2")), 2)
+    assert [e.message_id for e in _handed(judging)] == ["2.1", "2.2"]
 
 
 @pytest.mark.asyncio
@@ -279,17 +286,18 @@ async def test_redteam_a_mention_never_stops_a_judging_turn_at_work(judging, bus
 async def test_redteam_a_command_reaches_the_judging_turn_it_is_for(judging, text):
     await judging._handle_slack_message(_message("one", "2.1"))
     await _settled()
-    await judging._handle_slack_message(_message(text, "2.2"))
-    assert judging.stopped == [] and _handed(judging)[-1].message_id == "2.2"
+    await asyncio.wait_for(judging._handle_slack_message(_message(text, "2.2")), 2)
+    assert _handed(judging)[-1].message_id == "2.2"
 
 
 @pytest.mark.asyncio
-async def test_redteam_a_mention_stops_neither_another_persons_judging_turn_nor_an_addressed_one(judging):
+async def test_redteam_a_mention_waits_for_neither_another_persons_judging_turn_nor_an_addressed_one(judging):
     await judging._handle_slack_message(_message("one", "2.1"))
     await _settled()
-    await judging._handle_slack_message(_message(f"<@{BOT_USER_ID}> two", "2.2", user=BOB))
-    await judging._handle_slack_message(_message(f"<@{BOT_USER_ID}> three", "2.3", user=BOB))
-    assert judging.stopped == [] and [e.message_id for e in _handed(judging)] == ["2.1", "2.2", "2.3"]
+    for text, ts in [("two", "2.2"), ("three", "2.3")]:
+        await asyncio.wait_for(
+            judging._handle_slack_message(_message(f"<@{BOT_USER_ID}> {text}", ts, user=BOB)), 2)
+    assert [e.message_id for e in _handed(judging)] == ["2.1", "2.2", "2.3"]
 
 
 @pytest.mark.asyncio
