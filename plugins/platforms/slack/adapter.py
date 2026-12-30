@@ -5698,7 +5698,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         watermark_args = dict(
             channel_id=channel_id, thread_ts=event_thread_ts, user_id=user_id, team_id=team_id)
         if not has_active_thread_session:
-            await _fetch()
+            await _fetch(**({"force_refresh": True} if self._quiet_letting_through(team_id, ts) else {}))
             (
                 thread_root_media_urls, thread_root_media_types,
             ) = await self._collect_thread_root_images(
@@ -5837,7 +5837,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         # the same ts must not suppress each other.
         event_ts = event.get("_slack_changed_event_ts") or event.get("ts", "")
         dedup_team_id = self._event_team_id(event, payload)
-        if event_ts and not self._quiet_released(dedup_team_id, event_ts) \
+        if event_ts and not self._quiet_released(dedup_team_id, event_ts, event) \
                 and self._dedup.is_duplicate(self._workspace_event_id(dedup_team_id, event_ts)):
             return None
         channel_id = event.get("channel", "")
