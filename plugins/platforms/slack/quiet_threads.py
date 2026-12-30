@@ -1,10 +1,10 @@
 """Unaddressed thread replies wait for the thread to go quiet (fork, Lara): ``extra.thread_quiet_seconds``.
 
-A reply ``thread_reply_judgement`` lets go unanswered is held instead of handed to the agent: 👀 on the
-sender's newest held message, and once no turn of the thread runs and nothing new came for the configured
-time, each person's newest held message is admitted again as their one turn, their earlier held ones left
-unread in the thread context. A reply that must be answered goes through at once and takes its sender's held
-messages along. Held messages live in memory only; disconnect takes their 👀 off.
+A reply ``thread_reply_judgement`` lets go unanswered is held instead of handed to the agent, with no
+reaction on it: once no turn of the thread runs and nothing new came for the configured time, each person's
+newest held message is admitted again as their one turn, their earlier held ones left unread in the thread
+context. A reply that must be answered goes through at once and takes its sender's held messages along.
+Held messages live in memory only.
 """
 from __future__ import annotations
 
@@ -35,7 +35,6 @@ class QuietThreadsMixin:
         self._quiet_timers: dict[tuple, asyncio.Task] = {}
         self._quiet_releasing: set = set()
         self._quiet_unread: dict[Any, frozenset] = {}
-        self._quiet_eyes: set = set()
 
     def _quiet_ready(self) -> None:
         if not hasattr(self, "_quiet_holds"):
@@ -79,19 +78,12 @@ class QuietThreadsMixin:
             text=routing_text, bot_uid=bot_uid)
         holds = self._quiet_holds.get(key, {})
         if verdict is False:
-            mine = self._quiet_holds.setdefault(key, {}).setdefault(user_id, [])
-            if mine:
-                await self._quiet_eyes_off(channel_id, team_id, mine[-1].ts)
-            mine.append(_Held(event, payload, ts))
+            self._quiet_holds.setdefault(key, {}).setdefault(user_id, []).append(_Held(event, payload, ts))
             self._quiet_session_prefix[key] = self._quiet_thread_prefix(team_id, channel_id, thread_ts, is_dm)
-            self._quiet_eyes.add(marker)
-            await self._cue_write(self._react(channel_id, ts, "eyes", team_id, remove=False))
             self._arm_quiet_timer(key)
             return True
         earlier = holds.pop(user_id, [])
-        if earlier:
-            await self._quiet_eyes_off(channel_id, team_id, earlier[-1].ts)
-            self._note_quiet_unread(marker, [held.ts for held in earlier])
+        self._note_quiet_unread(marker, [held.ts for held in earlier])
         if holds:
             self._arm_quiet_timer(key)
         else:
@@ -124,8 +116,6 @@ class QuietThreadsMixin:
             self._forget_quiet_thread(key)
         else:
             self._arm_quiet_timer(key)
-        if mine:
-            await self._quiet_eyes_off(key[1], team_id, mine[-1].ts)
         marker = self._workspace_message_marker(team_id, held.ts)
         self._note_quiet_unread(marker, [other.ts for other in mine if other is not held])
         await self._admit_held(team_id, held)
@@ -175,7 +165,6 @@ class QuietThreadsMixin:
             await self._handle_slack_message(dict(held.event), held.payload)
         except Exception:
             logger.warning("[Slack] A held thread reply could not be handed over", exc_info=True)
-            await self._quiet_eyes_off(str(held.event.get("channel") or ""), team_id, held.ts)
         finally:
             self._quiet_releasing.discard(marker)
 
@@ -205,16 +194,8 @@ class QuietThreadsMixin:
         if timer is not None and not timer.done() and timer is not asyncio.current_task():
             timer.cancel()
 
-    async def _quiet_eyes_off(self, channel_id: str, team_id: str, ts: str) -> None:
-        marker = self._workspace_message_marker(team_id, ts)
-        if marker not in self._quiet_eyes:
-            return
-        self._quiet_eyes.discard(marker)
-        if channel_id:
-            await self._react(channel_id, ts, "eyes", team_id, remove=True)
-
     async def _quiet_turn_done(self, event: Any) -> None:
-        """A turn ended: a judging turn's 👀 comes off, and a thread with held replies waits anew."""
+        """A turn ended: a thread with held replies waits anew."""
         self._quiet_ready()
         source = getattr(event, "source", None)
         team_id = str(getattr(source, "scope_id", "") or "")
@@ -222,7 +203,6 @@ class QuietThreadsMixin:
         ts = str(getattr(event, "message_id", "") or "")
         marker = self._workspace_message_marker(team_id, ts)
         self._quiet_unread.pop(marker, None)
-        await self._quiet_eyes_off(channel_id, team_id, ts)
         key = self._workspace_thread_key(team_id, channel_id, str(getattr(source, "thread_id", "") or ""))
         if key in self._quiet_holds:
             self._arm_quiet_timer(key)
@@ -233,14 +213,8 @@ class QuietThreadsMixin:
             if not timer.done():
                 timer.cancel()
         self._quiet_timers.clear()
-        holds, self._quiet_holds = self._quiet_holds, {}
+        self._quiet_holds.clear()
         self._quiet_session_prefix.clear()
-        for key, by_owner in holds.items():
-            for held_list in by_owner.values():
-                try:
-                    await self._quiet_eyes_off(key[1], key[0], held_list[-1].ts)
-                except Exception:
-                    logger.debug("[Slack] 👀 on a held reply stayed at disconnect", exc_info=True)
 
 
 def _mention_text(event: dict) -> str:

@@ -1,9 +1,9 @@
 """``platforms.slack.extra.thread_quiet_seconds``: unaddressed thread replies wait for the thread to go quiet.
 
 A reply the bot may leave unanswered (``thread_reply_judgement`` says False) is not handed to the agent at
-once: 👀 goes on the sender's newest such message, and once no turn of that thread is running and nothing new
-arrived for the configured time, each person who spoke gets one turn, on their newest message, with their
-earlier waiting messages left in the thread context. A reply that must be answered goes through at once and
+once, and shows nothing on Slack: once no turn of that thread is running and nothing new arrived for the
+configured time, each person who spoke gets one turn, on their newest message, with their earlier waiting
+messages left in the thread context. A reply that must be answered goes through at once and
 takes its sender's waiting messages along; everyone else keeps waiting. Off (unset or zero), nothing waits.
 Driven through the real ``_handle_slack_message``.
 """
@@ -91,18 +91,18 @@ async def test_off_hands_an_unaddressed_reply_over_at_once(armed):
 
 
 @pytest.mark.asyncio
-async def test_an_unaddressed_reply_waits_with_eyes_on_it(armed):
-    await armed._handle_slack_message(_message("ok send it over", "2.1"))
-    assert _handed(armed) == []
-    assert _reactions(armed, remove=False) == [("2.1", "eyes")]
-
-
-@pytest.mark.asyncio
-async def test_the_eyes_move_to_the_senders_newest_waiting_message(armed):
+async def test_a_waiting_reply_never_touches_a_reaction(armed):
     await armed._handle_slack_message(_message("one", "2.1"))
-    await armed._handle_slack_message(_message("two", "2.2"))
-    assert ("2.1", "eyes") in _reactions(armed, remove=True)
-    assert ("2.2", "eyes") in _reactions(armed, remove=False)
+    await armed._handle_slack_message(_message("hm", "2.2", user=BOB))
+    await armed._handle_slack_message(_message("two", "2.3"))
+    assert _handed(armed) == []
+    await _quiet()
+    turns = _handed(armed)
+    assert len(turns) == 2
+    for turn in turns:
+        await armed.on_processing_start(turn)
+        await armed.on_processing_complete(turn, ProcessingOutcome.SUCCESS)
+    armed._react.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -144,24 +144,12 @@ async def test_a_running_turn_in_the_thread_holds_the_release_until_it_ends(arme
 
 
 @pytest.mark.asyncio
-async def test_the_judging_turn_takes_its_eyes_off_without_a_result_mark(armed):
-    await armed._handle_slack_message(_message("one", "2.1"))
-    await _quiet()
-    turn = _handed(armed)[0]
-    armed._react.reset_mock()
-    await armed.on_processing_complete(turn, ProcessingOutcome.SUCCESS)
-    assert _reactions(armed, remove=True) == [("2.1", "eyes")]
-    assert _reactions(armed, remove=False) == []
-
-
-@pytest.mark.asyncio
 async def test_redteam_a_mention_while_waiting_goes_through_at_once_with_the_senders_waiting_ones(armed):
     await armed._handle_slack_message(_message("one", "2.1"))
     await armed._handle_slack_message(_message("hm", "2.2", user=BOB))
     await armed._handle_slack_message(_message(f"<@{BOT_USER_ID}> so what is it?", "2.3"))
     (turn,) = _handed(armed)
     assert turn.message_id == "2.3" and turn.reply_expected is True
-    assert ("2.1", "eyes") in _reactions(armed, remove=True)
     assert "one" not in turn.text and "hm" not in turn.text
     assert armed._quiet_unread_for("", "2.3") == {"2.1"}
     await _quiet()
@@ -215,12 +203,32 @@ async def test_an_edit_that_adds_a_mention_goes_through_at_once(armed):
 
 
 @pytest.mark.asyncio
-async def test_disconnect_takes_the_eyes_off_waiting_messages(armed):
+@pytest.mark.parametrize("how", ["mention", "edit"])
+async def test_a_must_answer_among_waiting_replies_gets_the_usual_reactions_alone(armed, how):
+    armed.config.extra["expected_reply_cues"] = True
+    waiting = _message("one", "2.1")
+    await armed._handle_slack_message(_message("hm", "2.0", user=BOB))
+    await armed._handle_slack_message(waiting)
+    if how == "mention":
+        await armed._handle_slack_message(_message(f"<@{BOT_USER_ID}> so?", "2.2"))
+    else:
+        await armed._handle_slack_message(_edit(waiting, f"<@{BOT_USER_ID}> one"))
+    (turn,) = _handed(armed)
+    await armed.on_processing_start(turn)
+    await asyncio.sleep(0)
+    assert _reactions(armed, remove=False) == [(turn.message_id, "eyes")]
+    await armed.on_processing_complete(turn, ProcessingOutcome.SUCCESS)
+    assert _reactions(armed, remove=True) == [(turn.message_id, "eyes")]
+    assert _reactions(armed, remove=False) == [(turn.message_id, "eyes"), (turn.message_id, "white_check_mark")]
+
+
+@pytest.mark.asyncio
+async def test_disconnect_drops_waiting_messages(armed):
     await armed._handle_slack_message(_message("one", "2.1"))
     await armed._drop_quiet_holds()
-    assert ("2.1", "eyes") in _reactions(armed, remove=True)
     await _quiet()
     assert _handed(armed) == []
+    armed._react.assert_not_awaited()
 
 
 def test_a_line_reads_past_its_owners_earlier_waiting_messages(adapter):
