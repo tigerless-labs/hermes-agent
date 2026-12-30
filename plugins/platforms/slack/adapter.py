@@ -81,9 +81,9 @@ try:
 except ImportError:  # pragma: no cover - plugin loaded outside package context
     import history_socket  # type: ignore
 try:
-    from .quiet_threads import QuietThreadsMixin
+    from .judging_turns import JudgingTurnsMixin
 except ImportError:  # pragma: no cover - plugin loaded outside package context
-    from quiet_threads import QuietThreadsMixin  # type: ignore
+    from judging_turns import JudgingTurnsMixin  # type: ignore
 
 
 logger = logging.getLogger(__name__)
@@ -1114,7 +1114,7 @@ _SHARE_POLL_ATTEMPTS = 10
 _SHARE_POLL_SECONDS = 0.5
 
 
-class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
+class SlackAdapter(JudgingTurnsMixin, BasePlatformAdapter):
     """Slack bot adapter (Socket Mode).
     Needs SLACK_BOT_TOKEN (xoxb-, API calls) and SLACK_APP_TOKEN (xapp-, Socket Mode). DMs +
     mention-gated channels, threads, attachments, slash commands, status text."""
@@ -1227,7 +1227,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         self._reacting_message_ids: set = set()
         # cue_writes_in_background (fork, Lara): an in-flight 👀 per message marker, awaited before its swap.
         self._eyes_in_flight: dict = {}
-        self._init_quiet_threads()
+        self._init_judging_turns()
         # Active Assistant statuses by (team_id, channel_id, thread_ts) so cleanup
         # can't clear an overlapping Slack Connect workspace; evicted oldest-thread-first.
         self._active_status_threads: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -2062,7 +2062,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
     async def disconnect(self) -> None:
         """Disconnect from Slack."""
         self._running = False
-        await self._drop_quiet_holds()
+        await self._drop_judging_waits()
         # Seal dangling native streams so no live-typing indicator survives a restart.
         for key, stream in list(self._active_streams.items()):
             await self._seal_stream(key, stream)
@@ -4333,7 +4333,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Swap the in-progress reaction for a final success/failure reaction."""
-        await self._quiet_turn_done(event)
+        self._judging_turn_done(event)
         target = self._reacting_target(event)
         if target is None:
             return
@@ -5336,7 +5336,9 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         """``extra.edited_message_note``: a new edit of a message already handed to the agent. The author's
         latest message in the line (within ``extra.edited_message_steer_seconds``) comes in again as their own
         message carrying the note, so a running turn takes it as a steer and an idle line answers it; an
-        earlier one's note waits for the line's next turn. True when the change was taken here (bots' edits
+        earlier one's note waits for the line's next turn. With ``extra.thread_judging_turns`` an edit of a thread
+        reply nobody addressed to the bot comes in as that message again: judged, or answered as a new mention
+        once it mentions the bot, also when it is not the latest. True when the change was taken here (bots' edits
         are dropped); False leaves it to upstream's path."""
         template = self._extra_text("edited_message_note")
         current = event.get("message")
@@ -5377,13 +5379,26 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
             fresh = time.time() - float(original_ts) <= self._edited_message_steer_seconds()
         except ValueError:
             fresh = False
+        mentioned = await self._unaddressed_edit_verdict(
+            event, team_id=team_id, channel_id=channel_id, author=author, one_to_one=channel_type == "im")
+        if fresh and mentioned and not (latest and self._edited_message_reanswer()):
+            await self._take_edited_again(event, payload, team_id=team_id, channel_id=channel_id,
+                                          line=self._source_session_key(source), mentioned=True)
+            return True
         if latest and fresh and self._edited_message_reanswer():
             withdrawn = await self._withdraw_line_turn(source, team_id, channel_id, thread_ts, original_ts, author)
-            if withdrawn is None:
+            if withdrawn is None and mentioned:
+                await self._stop_line_turn(source, team_id, channel_id, thread_ts, author)
+            elif withdrawn is None:
                 await self._keep_line_note(source, note)
                 return True
             if withdrawn and self._extra_text("edited_message_withdrawn_note"):
                 note = f"{note}\n{self._extra_text('edited_message_withdrawn_note')}"
+            if mentioned is not None:
+                await self._keep_line_note(source, note, for_background=False)
+                await self._take_edited_again(event, payload, team_id=team_id, channel_id=channel_id,
+                                              line=self._source_session_key(source), mentioned=mentioned)
+                return True
         if latest and fresh:
             await self.handle_message(MessageEvent(
                 text=note, message_type=MessageType.TEXT, source=source, raw_message=current,
@@ -5507,7 +5522,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         usable = callable(session_key_for) and hasattr(session_db, "set_meta")
         return (session_key_for, session_db) if usable else (None, None)
 
-    async def _keep_line_note(self, source: Any, note: str) -> None:
+    async def _keep_line_note(self, source: Any, note: str, *, for_background: bool = True) -> None:
         session_key_for, session_db = self._line_store()
         if session_db is None:
             logger.info("[Slack] An edit of an earlier message has no session store to wait in")
@@ -5515,7 +5530,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         from agent.line_notes import chat_note_key, keep_chat_note, keep_line_note
         try:
             await asyncio.to_thread(keep_line_note, session_db, session_key_for(source), note)
-            if self._edited_message_note_in_background_turns() and chat_note_key(source):
+            if for_background and self._edited_message_note_in_background_turns() and chat_note_key(source):
                 await asyncio.to_thread(keep_chat_note, session_db, chat_note_key(source), note)
         except Exception:
             logger.warning("[Slack] An edit of an earlier message was not kept for the next turn", exc_info=True)
@@ -5698,7 +5713,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         watermark_args = dict(
             channel_id=channel_id, thread_ts=event_thread_ts, user_id=user_id, team_id=team_id)
         if not has_active_thread_session:
-            await _fetch(**({"force_refresh": True} if self._quiet_letting_through(team_id, ts) else {}))
+            await _fetch(**({"force_refresh": True} if self._judging_letting_through(team_id, ts) else {}))
             (
                 thread_root_media_urls, thread_root_media_types,
             ) = await self._collect_thread_root_images(
@@ -5824,7 +5839,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
                 (_bot_profile.get("name") if isinstance(_bot_profile, dict) else "") or "",
                 event.get("channel", ""), event.get("ts", ""), event.get("thread_ts", ""))
         if event.get("subtype") == "message_changed":
-            if await self._quiet_edit_taken(event, payload):
+            if await self._waiting_edit_taken(event, payload):
                 return None
             if await self._edit_reaches_its_line(event, payload):
                 return None
@@ -5837,7 +5852,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         # the same ts must not suppress each other.
         event_ts = event.get("_slack_changed_event_ts") or event.get("ts", "")
         dedup_team_id = self._event_team_id(event, payload)
-        if event_ts and not self._quiet_released(dedup_team_id, event_ts, event) \
+        if event_ts and not self._judging_admits(dedup_team_id, event_ts, event) \
                 and self._dedup.is_duplicate(self._workspace_event_id(dedup_team_id, event_ts)):
             return None
         channel_id = event.get("channel", "")
@@ -6000,7 +6015,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
             await self._keep_handed_message(team_id, channel_id, thread_ts, user_id, _claim_ts, is_dm=is_dm)
         self._drop_ended_task_card(
             team_id, channel_id, thread_ts, self._thread_line_owner(channel_id, thread_ts, user_id, team_id, is_dm=is_dm))
-        if await self._quiet_hold_taken(
+        if await self._judging_turn_taken(
                 event, payload, team_id=dedup_team_id, channel_id=channel_id, thread_ts=event_thread_ts or "",
                 user_id=user_id, ts=ts, is_dm=is_dm, in_shared_thread=is_thread_reply and not is_one_to_one_dm,
                 addressed=is_mentioned or is_command_text or force_process, routing_text=routing_text,
@@ -6036,7 +6051,8 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
                 thread_ts=event_thread_ts, team_id=team_id, user_id=user_id, text=routing_text,
                 bot_uid=bot_uid))
         msg_event.source.event_proof = _event_proof_of(payload)
-        msg_event.source.unaddressed = self._quiet_unaddressed(dedup_team_id, ts, msg_event.reply_expected)
+        msg_event.source.unaddressed = self._unaddressed_mark(
+            msg_event.reply_expected, in_shared_thread=is_thread_reply and not is_one_to_one_dm)
         msg_event.source.other_line_owners = await self._other_line_owners(
             channel_id, event_thread_ts if is_thread_reply else None, team_id,
             line_owner=self._thread_line_owner(channel_id, event_thread_ts, user_id, team_id, is_dm=is_dm))
@@ -7396,9 +7412,9 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
         """
         bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
         read_key = _line_read_key(team_id, channel_id, thread_ts, line_owner)
+        unread = self._judging_unread_for(team_id, current_ts) if line_owner else frozenset()
         if line_owner and without_own and after_ts:
-            after_ts = _later_ts(_line_seen_through(
-                messages, line_owner, current_ts, after_ts, unread=self._quiet_unread_for(team_id, current_ts)),
+            after_ts = _later_ts(_line_seen_through(messages, line_owner, current_ts, after_ts, unread=unread),
                 self._line_read_through.get(read_key, ""))
         if line_owner:
             self._remember_line_read(read_key, messages)
@@ -7411,7 +7427,7 @@ class SlackAdapter(QuietThreadsMixin, BasePlatformAdapter):
                 continue
             is_parent = msg_ts == thread_ts
             # Skip already-consumed messages; parent still flows through for parent_text capture.
-            skip_for_delta = bool(after_ts and msg_ts and msg_ts <= after_ts)
+            skip_for_delta = bool(after_ts and msg_ts and msg_ts <= after_ts and msg_ts not in unread)
             if skip_for_delta and not is_parent:
                 continue
             if without_own and not line_owner and not is_parent and self._is_own_bot_message(msg, team_id):
@@ -8461,7 +8477,7 @@ def _line_seen_through(
         messages: list, line_owner: str, current_ts: str, after_ts: str, unread: Any = ()) -> str:
     """How far a line has read: its watermark, or its owner's last message before this one when later.
     Every message of the owner was a turn of the line, which read the thread up to it, except ``unread``
-    (held while the thread went quiet, ``thread_quiet_seconds``); a line's first turn runs before its
+    (waiting for the line's turn to end, ``thread_judging_turns``); a line's first turn runs before its
     session exists, so that turn's watermark is never stored."""
     def _ts(value: str) -> float:
         try:

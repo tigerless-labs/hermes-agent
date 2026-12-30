@@ -101,8 +101,8 @@ class SessionSource:
     # Wire-invisible: the adapter's verdict that this conversation is a group chat (Slack ``group_chat_flag``);
     # None when the adapter gave none. Bound per turn as HERMES_SESSION_GROUP_CHAT.
     group_chat: Optional[bool] = field(default=None, compare=False)
-    # Wire-invisible: the adapter marks a turn nobody addressed to the bot (Slack ``thread_quiet_seconds``: held
-    # replies judged once the thread went quiet). Bound per turn as HERMES_SESSION_UNADDRESSED.
+    # Wire-invisible: the adapter marks a turn nobody addressed to the bot (Slack ``thread_judging_turns``: a
+    # thread reply that may stay unanswered). Bound per turn as HERMES_SESSION_UNADDRESSED.
     unaddressed: Optional[bool] = field(default=None, compare=False)
     # Wire-invisible: the owners of the other lines the bot has replied in, in this thread (Slack ``thread_lines``), as
     # ``(user id, display name)`` in thread order. Bound per turn as HERMES_SESSION_OTHER_LINE_OWNERS.
