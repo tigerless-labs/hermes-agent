@@ -5,6 +5,8 @@ once, and shows nothing on Slack: once no turn of that thread is running and not
 configured time, each person who spoke gets one turn, on their newest message, with their earlier waiting
 messages left in the thread context. A reply that must be answered goes through at once and
 takes its sender's waiting messages along; everyone else keeps waiting. Off (unset or zero), nothing waits.
+A reply that writes one of ``extra.thread_quiet_names`` does not wait: its sender gets the same judging turn at
+once, or as soon as the turn running in their own line ends.
 Driven through the real ``_handle_slack_message``.
 """
 import asyncio
@@ -13,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from gateway.platforms.event import ProcessingOutcome
+from plugins.platforms.slack.quiet_threads import _LINE_FREE_CHECK_SECONDS
 from tests.gateway.test_slack_ignore_other_user_mentions import (  # noqa: F401 - fixtures
     BOT_USER_ID, CHANNEL_ID, OTHER_USER_ID, _redirect_cache, adapter,
 )
@@ -261,3 +264,142 @@ async def test_off_marks_nothing(armed):
     armed.config.extra.pop("thread_quiet_seconds")
     await armed._handle_slack_message(_message("one", "2.1"))
     assert _handed(armed)[0].source.unaddressed is None
+
+
+@pytest.fixture
+def named(armed):
+    armed.config.extra.update({"thread_quiet_names": ["Tiger"], "expected_reply_cues": True})
+    return armed
+
+
+async def _soon():
+    await asyncio.sleep(QUIET * 0.3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "tiger what do you think?", "thanks TIGER.", "问一下tiger吧", "Tiger你看一下", "@tiger 看一下", "she asked:tiger, right?",
+    "is this Tiger's number?", "tiger - can you look?", "<@U_BOB> ask tiger about it"])
+async def test_a_reply_that_writes_her_name_is_judged_at_once_and_may_stay_unanswered(named, text):
+    await named._handle_slack_message(_message(text, "2.1"))
+    await _soon()
+    (turn,) = _handed(named)
+    assert turn.message_id == "2.1" and turn.reply_expected is False and turn.source.unaddressed is True
+    await named.on_processing_start(turn)
+    await named.on_processing_complete(turn, ProcessingOutcome.SUCCESS)
+    named._react.assert_not_awaited()
+    await _quiet()
+    assert len(_handed(named)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "tigers are cats", "gotiger.ai is up", "the tiger-test channel", "in <#C0TIGER|tiger>", "team/tiger is a path",
+    "<https://example.com/tiger|tiger doc>", "write to <mailto:tiger@example.com|tiger@example.com>",
+    "nice :tiger: there", "see tiger_bot", "tiger.example.com is down"])
+async def test_redteam_her_name_inside_another_word_or_link_still_waits(named, text):
+    await named._handle_slack_message(_message(text, "2.1"))
+    await _soon()
+    assert _handed(named) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names", [None, [], "", 7, [""], [None, 3], {"tiger": 1}])
+async def test_redteam_without_usable_names_a_named_reply_waits(named, names):
+    named.config.extra["thread_quiet_names"] = names
+    await named._handle_slack_message(_message("tiger what do you think?", "2.1"))
+    await _soon()
+    assert _handed(named) == []
+    await _quiet()
+    assert len(_handed(named)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_named_reply_takes_its_senders_waiting_ones_along_and_others_keep_waiting(named):
+    await named._handle_slack_message(_message("one", "2.1"))
+    await named._handle_slack_message(_message("hm", "2.2", user=BOB))
+    await named._handle_slack_message(_message("tiger, which one?", "2.3"))
+    await _soon()
+    (turn,) = _handed(named)
+    assert turn.message_id == "2.3" and turn.source.user_id == ALICE
+    assert named._quiet_unread_for("", "2.3") == {"2.1"}
+    await _quiet()
+    assert [(e.source.user_id, e.message_id) for e in _handed(named)[1:]] == [(BOB, "2.2")]
+
+
+@pytest.mark.asyncio
+async def test_a_named_reply_waits_only_for_the_turn_in_its_senders_own_line(named):
+    key = _running(named, ALICE)
+    await named._handle_slack_message(_message("one", "2.1"))
+    await named._handle_slack_message(_message("tiger, both please", "2.2"))
+    await named._handle_slack_message(_message("tiger, and a chart", "2.3"))
+    await _quiet()
+    assert _handed(named) == []
+    del named._active_sessions[key]
+    await asyncio.sleep(_LINE_FREE_CHECK_SECONDS * 1.5)
+    (turn,) = _handed(named)
+    assert turn.message_id == "2.3" and turn.source.unaddressed is True
+    assert named._quiet_unread_for("", "2.3") == {"2.1", "2.2"}
+
+
+@pytest.mark.asyncio
+async def test_a_turn_in_another_persons_line_does_not_hold_a_named_reply(named):
+    _running(named, BOB)
+    await named._handle_slack_message(_message("tiger, which one?", "2.1"))
+    await _soon()
+    assert [e.message_id for e in _handed(named)] == ["2.1"]
+
+
+@pytest.mark.asyncio
+async def test_two_named_replies_in_a_row_never_enter_one_line_together(named):
+    entered = asyncio.Event()
+
+    async def slow(*_args, **_kwargs):
+        entered.set()
+        await asyncio.sleep(QUIET)
+        return None, [], []
+
+    with patch.object(named, "_hydrate_thread_context", new=AsyncMock(side_effect=slow)):
+        await named._handle_slack_message(_message("tiger, one", "2.1"))
+        await asyncio.wait_for(entered.wait(), 2)
+        await named._handle_slack_message(_message("tiger, two", "2.2"))
+        await _soon()
+        assert _handed(named) == []
+        await asyncio.sleep(QUIET * 5)
+    assert [e.message_id for e in _handed(named)] == ["2.1", "2.2"]
+
+
+@pytest.mark.asyncio
+async def test_an_edit_that_writes_her_name_is_judged_at_once(named):
+    waiting = _message("which one?", "2.1")
+    await named._handle_slack_message(waiting)
+    await named._handle_slack_message(_edit(waiting, "tiger, which one?"))
+    await _soon()
+    (turn,) = _handed(named)
+    assert turn.message_id == "2.1" and turn.reply_expected is False and turn.source.unaddressed is True
+    named._react.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_redteam_a_mention_beside_her_name_must_be_answered(named):
+    await named._handle_slack_message(_message(f"tiger <@{BOT_USER_ID}> so?", "2.1"))
+    (turn,) = _handed(named)
+    assert turn.reply_expected is True and turn.source.unaddressed is None
+
+
+@pytest.mark.asyncio
+async def test_redteam_her_name_alone_at_a_channels_top_level_wakes_nobody(named):
+    await named._handle_slack_message(
+        {"channel": CHANNEL_ID, "channel_type": "channel", "user": ALICE, "text": "tiger hello?", "ts": "3.1"})
+    await _quiet()
+    assert _handed(named) == []
+
+
+@pytest.mark.asyncio
+async def test_disconnect_drops_a_named_reply_waiting_for_its_line(named):
+    key = _running(named, ALICE)
+    await named._handle_slack_message(_message("tiger, both please", "2.1"))
+    await named._drop_quiet_holds()
+    del named._active_sessions[key]
+    await _quiet()
+    assert _handed(named) == [] and not named._quiet_soon
