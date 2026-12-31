@@ -387,6 +387,8 @@ DEFAULT_CONFIG = {
         "docker_mount_cwd_to_workspace": False,  # mount host cwd at /workspace (weakens isolation)
         # "chat": each chat writes and mounts only its own cache/<kind>/chats/<chat> (uploads, screenshots,
         # web pages, spillover), media delivery refuses other chats' files, chat-less sessions mount none.
+        # "line": as "chat", but what a session fetches is its speaker's alone (<chat>.by-<person>); only the
+        # attachments sent in the chat stay readable by everyone there (<chat>.shared).
         "docker_cache_scope": "shared",
         # true: a session sandbox whose task registered a kept_disk override mounts <hermes home>/kept-disks/<name>
         # home and workspace at /root and /workspace instead of tmpfs; the disk outlives the sandbox.

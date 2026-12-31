@@ -4,6 +4,7 @@ Import-safe, stdlib-only — importable from anywhere without circular-import ri
 """
 
 import contextlib
+import hashlib
 import os
 import re
 import shutil
@@ -413,7 +414,8 @@ def get_bundled_skills_dir(default: Path | None = None) -> Path:
     return _packaged_dir("HERMES_BUNDLED_SKILLS", default, "skills")
 
 
-# Cache dirs that ``terminal.docker_cache_scope: chat`` narrows to ``<dir>/chats/<chat>``.
+# Cache dirs that ``terminal.docker_cache_scope: chat`` narrows to ``<dir>/chats/<chat>`` and ``line`` to
+# ``<dir>/chats/<chat>.by-<person>`` plus the chat's ``<dir>/chats/<chat>.shared``.
 CHAT_SCOPED_CACHE_SUBPATHS = frozenset({
     "cache/documents", "cache/images", "cache/audio", "cache/videos", "cache/screenshots", "cache/web",
     "cache/delegation", "cache/spillover", "images", "attachments"})
@@ -427,14 +429,41 @@ def chat_scope_slug(platform: str, chat_id: str) -> str:
     return f"{clean(platform)}-{clean(chat_id)}"
 
 
-def chat_cache_scope_enabled() -> bool:
-    """True when ``terminal.docker_cache_scope`` is ``chat`` (bridged to ``TERMINAL_DOCKER_CACHE_SCOPE``)."""
+_PLAIN_PERSON_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def line_scope_slug(platform: str, chat_id: str, user_id: str) -> str:
+    """Name of one person's line in one chat. An id that is not already a plain name goes in as its digest, so
+    it can neither escape nor meet another person's; the dot keeps it apart from every ``chat_scope_slug``."""
+    person = str(user_id)
+    named = (f"by-{person}" if _PLAIN_PERSON_ID.fullmatch(person) else
+             f"by.{hashlib.sha256(person.encode('utf-8', 'surrogatepass')).hexdigest()}")
+    return f"{chat_scope_slug(platform, chat_id)}.{named}"
+
+
+def shared_scope_slug(platform: str, chat_id: str) -> str:
+    """Name of the part of a chat's caches that all its lines read: the attachments people sent there."""
+    return f"{chat_scope_slug(platform, chat_id)}.shared"
+
+
+def _docker_cache_scope() -> str:
     try:
         from tools.terminal_scope import terminal_env
         value = terminal_env("TERMINAL_DOCKER_CACHE_SCOPE")
     except Exception:
         value = os.environ.get("TERMINAL_DOCKER_CACHE_SCOPE", "")
-    return str(value).strip().lower() == "chat"
+    return str(value).strip().lower()
+
+
+def chat_cache_scope_enabled() -> bool:
+    """True when ``terminal.docker_cache_scope`` (bridged to ``TERMINAL_DOCKER_CACHE_SCOPE``) is ``chat`` or
+    ``line``: caches belong to a chat, and with ``line`` to one person's line in it."""
+    return _docker_cache_scope() in ("chat", "line")
+
+
+def line_cache_scope_enabled() -> bool:
+    """True when ``terminal.docker_cache_scope`` is ``line``: within a chat each person has their own caches."""
+    return _docker_cache_scope() == "line"
 
 
 DEFAULT_CACHE_MAX_AGE_HOURS = 24
@@ -456,41 +485,84 @@ def cache_max_age_hours() -> int:
     return hours if hours >= 1 else DEFAULT_CACHE_MAX_AGE_HOURS
 
 
-_BORROWED_CHAT_CACHE_SCOPE: ContextVar[str] = ContextVar("hermes_borrowed_chat_cache_scope", default="")
+_BORROWED_CHAT_CACHE_SCOPE: ContextVar[tuple[str, str, str]] = ContextVar(
+    "hermes_borrowed_chat_cache_scope", default=("", "", ""))
+_CHAT_ATTACHMENTS_FOR: ContextVar[tuple[str, str]] = ContextVar("hermes_chat_attachments_for", default=("", ""))
 
 
 @contextlib.contextmanager
-def borrowed_chat_cache_scope(platform: str, chat_id: str):
+def borrowed_chat_cache_scope(platform: str, chat_id: str, user_id: str = ""):
     """Let a context that belongs to no chat (a background run working for one) use that chat's caches;
-    a session's own chat still wins. A blank platform or chat borrows nothing."""
-    token = _BORROWED_CHAT_CACHE_SCOPE.set(chat_scope_slug(platform, chat_id) if platform and chat_id else "")
+    a session's own chat still wins. A blank platform or chat borrows nothing. With ``line`` it borrows
+    *user_id*'s line; without a person it reads only what the whole chat shares."""
+    token = _BORROWED_CHAT_CACHE_SCOPE.set((platform, chat_id, user_id) if platform and chat_id else ("", "", ""))
     try:
         yield
     finally:
         _BORROWED_CHAT_CACHE_SCOPE.reset(token)
 
 
-def current_chat_cache_scope() -> str | None:
-    """None: caches are shared (default). ``""``: caches are scoped but this context belongs to no
-    chat and borrows none, so it sees no cache. Otherwise the current (or borrowed) chat's slug."""
-    if not chat_cache_scope_enabled():
-        return None
+@contextlib.contextmanager
+def chat_attachments_scope(platform: str, chat_id: str):
+    """Write the attachments people sent in *chat_id* where all of that chat's lines read them (``line``; with
+    ``chat`` this is ``borrowed_chat_cache_scope``). Inside a session of another chat they stay that session's."""
+    token = _CHAT_ATTACHMENTS_FOR.set((platform, chat_id) if platform and chat_id else ("", ""))
+    try:
+        with borrowed_chat_cache_scope(platform, chat_id):
+            yield
+    finally:
+        _CHAT_ATTACHMENTS_FOR.reset(token)
+
+
+def _current_line() -> tuple[str, str, str]:
+    """``(platform, chat, person)`` of the current session, else the borrowed one; blank outside any chat."""
     try:
         from gateway.session_context import get_session_env
         platform, chat_id = get_session_env("HERMES_SESSION_PLATFORM"), get_session_env("HERMES_SESSION_CHAT_ID")
+        user_id = get_session_env("HERMES_SESSION_USER_ID")
     except Exception:
+        return "", "", ""
+    return (platform, chat_id, user_id) if platform and chat_id else _BORROWED_CHAT_CACHE_SCOPE.get()
+
+
+def current_chat_cache_scope() -> str | None:
+    """Where this context writes its cache files. None: caches are shared (default). ``""``: caches are scoped
+    but this context belongs to no chat and borrows none (with ``line``: or to no person), so it writes none.
+    Otherwise the slug of the current (or borrowed) chat, or with ``line`` of the person's line in it."""
+    if not chat_cache_scope_enabled():
+        return None
+    platform, chat_id, user_id = _current_line()
+    if not (platform and chat_id):
         return ""
-    return chat_scope_slug(platform, chat_id) if platform and chat_id else _BORROWED_CHAT_CACHE_SCOPE.get()
+    if not line_cache_scope_enabled():
+        return chat_scope_slug(platform, chat_id)
+    if _CHAT_ATTACHMENTS_FOR.get() == (platform, chat_id):
+        return shared_scope_slug(platform, chat_id)
+    return line_scope_slug(platform, chat_id, user_id) if user_id else ""
+
+
+def readable_chat_cache_scopes() -> list[str] | None:
+    """Slugs this context reads, its own first: None when caches are shared, none outside any chat, the chat's
+    with ``chat``, and with ``line`` the person's line plus what the whole chat shares."""
+    if not chat_cache_scope_enabled():
+        return None
+    platform, chat_id, user_id = _current_line()
+    if not (platform and chat_id):
+        return []
+    if not line_cache_scope_enabled():
+        return [chat_scope_slug(platform, chat_id)]
+    own = [line_scope_slug(platform, chat_id, user_id)] if user_id else []
+    return [*own, shared_scope_slug(platform, chat_id)]
 
 
 def chat_scoped_roots(roots) -> list[Path]:
     """With ``terminal.docker_cache_scope: chat`` each cache root narrows to the current chat's ``chats/<chat>``
-    dir (none outside a chat); shared caches keep the roots. The one rule every host-side reader of the caches
-    (media delivery, vision) applies."""
-    scope = current_chat_cache_scope()
-    if scope is None:
+    dir, with ``line`` to the person's line and the chat's shared part (none outside a chat); shared caches keep
+    the roots. The one rule every host-side reader of the caches (media delivery, vision) applies."""
+    scopes = readable_chat_cache_scopes()
+    if scopes is None:
         return [Path(root) for root in roots]
-    return [Path(root) / "chats" / scope for root in roots] if scope else []
+    return [Path(root) / "chats" / scope for root in roots for scope in scopes]
 
 
 def get_hermes_dir(new_subpath: str, old_name: str, *, home: Path | None = None, chat_scoped: bool = True) -> Path:

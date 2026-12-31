@@ -33,13 +33,13 @@ def cache_dir(kind: str) -> Path:
     the current chat's own part, ``cache/<top>/chats/<chat>/<rest>`` for a nested kind such as
     ``generated/images``: the root delivery, vision and the sandbox mounts use. Raises ``PermissionError``
     in a context outside any chat."""
-    from hermes_constants import chat_scoped_roots, get_hermes_home
+    from hermes_constants import current_chat_cache_scope, get_hermes_home
     top, _, rest = kind.partition("/")
-    roots = chat_scoped_roots([get_hermes_home() / "cache" / top])
-    if not roots:
+    root, scope = get_hermes_home() / "cache" / top, current_chat_cache_scope()
+    if scope == "":
         raise PermissionError("generated media can only be saved inside a chat: caches are scoped by chat "
                               "and this context belongs to none")
-    directory = roots[0] / rest if rest else roots[0]
+    directory = (root / "chats" / scope if scope else root) / rest
     directory.mkdir(parents=True, exist_ok=True)
     return directory
 

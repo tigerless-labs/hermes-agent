@@ -3746,7 +3746,7 @@ class BasePlatformAdapter(ABC):
             return contextlib.nullcontext()
 
     def _delivering_session_scope(self, source: Optional[SessionSource], session_key: str):
-        """Chat and session of the turn that produced a reply, bound while its attachments are
+        """Chat, person and session of the turn that produced a reply, bound while its attachments are
         validated after the turn. The session id comes from the store's routing index, looked up
         only if a sandbox fetch needs it, never from ``os.environ``. A no-op without a source."""
         if source is None:
@@ -3764,6 +3764,7 @@ class BasePlatformAdapter(ABC):
 
         platform = getattr(source.platform, "value", source.platform)
         return delivering_session_vars(platform=str(platform or ""), chat_id=str(source.chat_id or ""),
+                                       user_id=str(getattr(source, "user_id", None) or ""),
                                        session_key=session_key or "", session_id=session_id)
 
     def _final_delivery_adapter(self, source: Optional[SessionSource]) -> "BasePlatformAdapter":

@@ -6180,11 +6180,12 @@ class SlackAdapter(JudgingTurnsMixin, BasePlatformAdapter):
 
     def _in_chat_caches(self, channel_id: str):
         """With ``extra.files_by_id``, cache into *channel_id*'s own caches (the chat a file came from or
-        is fetched for) even before a session binds that chat, so a file is found there again."""
+        is fetched for) even before a session binds that chat, so a file is found there again. With caches
+        scoped by line that is the part all the chat's lines read."""
         if not (self._files_by_id() and channel_id):
             return contextlib.nullcontext()
-        from hermes_constants import borrowed_chat_cache_scope
-        return borrowed_chat_cache_scope("slack", channel_id)
+        from hermes_constants import chat_attachments_scope
+        return chat_attachments_scope("slack", channel_id)
 
     def _kept_as(self, f: Dict[str, Any]) -> Dict[str, Any]:
         """Writer kwargs keeping *f* under its Slack id (``{}`` when not kept by id)."""

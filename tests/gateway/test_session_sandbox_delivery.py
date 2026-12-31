@@ -22,14 +22,15 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
 from gateway.session_context import clear_session_vars, get_session_env
-from hermes_constants import chat_scope_slug
+from hermes_constants import chat_scope_slug, line_scope_slug, shared_scope_slug
 from tools.environments.base import FileFetchError
 
 CHAT, OTHER_CHAT = "C1", "C2"
 SESSION_KEY = "agent:main:slack:channel:C1:U1"
 OWN, OTHER = "20261005_213333_aaaaaaaa", "20261005_213334_bbbbbbbb"
 REPORT = "/tmp/report.xlsx"
-SESSION_VARS = ("HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_KEY", "HERMES_SESSION_ID")
+SESSION_VARS = ("HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_USER_ID", "HERMES_SESSION_KEY",
+                "HERMES_SESSION_ID")
 
 
 class _Sandbox:
@@ -146,6 +147,33 @@ def test_a_reply_delivers_its_own_chats_cached_file_after_the_turn_cleared_its_s
     delivered, _ = _deliver(f"Here: MEDIA:{mine} and MEDIA:{theirs}", {SESSION_KEY: OWN})
 
     assert delivered == [str(mine.resolve())]
+
+
+def test_with_caches_scoped_by_line_a_reply_delivers_its_person_s_own_files_and_the_chat_s_attachments(
+        home: Path, strict: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TERMINAL_DOCKER_CACHE_SCOPE", "line")
+    documents = home / "cache" / "documents" / "chats"
+    mine, sent, theirs, before = (documents / slug / f"doc_{index}.pdf" for index, slug in enumerate((
+        line_scope_slug("slack", CHAT, "U1"), shared_scope_slug("slack", CHAT), line_scope_slug("slack", CHAT, "U2"),
+        chat_scope_slug("slack", CHAT))))
+    for path in (mine, sent, theirs, before):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"%PDF")
+
+    delivered, after = _deliver(" ".join(f"MEDIA:{path}" for path in (mine, sent, theirs, before)), {SESSION_KEY: OWN})
+
+    assert delivered == [str(mine.resolve()), str(sent.resolve())]
+    assert after == {name: "" for name in SESSION_VARS}
+
+
+def test_with_caches_scoped_by_line_a_file_brought_from_the_sandbox_is_the_person_s_own(
+        home: Path, sandboxes: dict, trusted: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TERMINAL_DOCKER_CACHE_SCOPE", "line")
+    sandboxes[OWN] = _Sandbox({REPORT: b"own"})
+
+    [delivered], _ = _deliver(f"MEDIA:{REPORT}", {SESSION_KEY: OWN})
+
+    assert home / "cache" / "documents" / "chats" / line_scope_slug("slack", CHAT, "U1") in Path(delivered).parents
 
 
 def test_a_reply_fetches_from_the_sandbox_of_the_session_that_produced_it(home: Path, sandboxes: dict) -> None:

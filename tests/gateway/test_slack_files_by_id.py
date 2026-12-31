@@ -11,7 +11,7 @@ import pytest
 
 from gateway.config import PlatformConfig
 from gateway.platforms import base
-from hermes_constants import chat_scope_slug
+from hermes_constants import chat_scope_slug, shared_scope_slug
 from plugins.platforms.slack.adapter import SlackAdapter, _ThreadContextCache, _slack_file_marker
 from plugins.platforms.slack.files import FILE_NOT_A_REFERENCE, FILE_NOT_IN_THIS_CONVERSATION, FILE_UNREADABLE
 
@@ -103,6 +103,22 @@ def test_a_message_s_attachments_land_in_its_own_chat_and_are_found_again(caches
     first, second = arrive(), arrive()
     assert first == second and len(downloads) == 1
     assert base.get_document_cache_dir() / "chats" / chat_scope_slug("slack", CHANNEL) in Path(first[0]).parents
+
+
+def test_with_caches_scoped_by_line_attachments_land_once_where_the_whole_chat_reads_them(caches, monkeypatch):
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    monkeypatch.setenv("TERMINAL_DOCKER_CACHE_SCOPE", "line")
+    adapter, downloads, _ = make_adapter({"files_by_id": True}, {CSV["id"]: {"ok": True, "file": CSV}})
+    [arrived], *_ = asyncio.run(adapter._collect_inbound_media({"files": [CSV]}, CHANNEL, TEAM, "", [], []))
+    assert base.get_document_cache_dir() / "chats" / shared_scope_slug("slack", CHANNEL) in Path(arrived).parents
+    for person in ("U0ALICE", "U0BOB"):
+        tokens = set_session_vars(platform="slack", chat_id=CHANNEL, user_id=person)
+        try:
+            assert asyncio.run(adapter.fetch_conversation_file(CHANNEL, CSV["id"], TEAM)).path == arrived
+        finally:
+            clear_session_vars(tokens)
+    assert len(downloads) == 1
 
 
 def test_a_thread_root_file_is_the_copy_its_message_brought(caches, monkeypatch):
