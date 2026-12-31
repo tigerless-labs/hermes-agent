@@ -7,6 +7,7 @@ dirs, and host cache dirs to mount or sync in, at creation and before each comma
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import posixpath
@@ -278,14 +279,12 @@ _CACHE_DIRS: list[tuple[str, str]] = [
 def _cache_dir_roots(container_base: str, *, create_missing: bool, scoped: bool = True) -> Iterator[tuple[Path, str]]:
     """Yield ``(host_dir, container_root)`` per cache dir; always maps to the *new* container layout.
     With ``terminal.docker_cache_scope: chat`` and *scoped*, only the current chat's
-    ``<dir>/chats/<chat>`` is yielded (same relative path inside the container), and nothing at all
-    for a context outside any chat."""
-    from hermes_constants import current_chat_cache_scope
+    ``<dir>/chats/<chat>`` is yielded (same relative path inside the container), with ``line`` the
+    person's line and the chat's shared part, and nothing at all for a context outside any chat."""
+    from hermes_constants import readable_chat_cache_scopes
     base = container_base.rstrip("/")
-    scope = current_chat_cache_scope() if scoped else None
-    if scope == "":
-        return
-    for new_subpath, old_name in _CACHE_DIRS:
+    scopes = readable_chat_cache_scopes() if scoped else None
+    for (new_subpath, old_name), scope in itertools.product(_CACHE_DIRS, [""] if scopes is None else scopes):
         host_dir = get_hermes_dir(new_subpath, old_name, chat_scoped=False)
         container_root = f"{base}/{new_subpath}"
         if scope:

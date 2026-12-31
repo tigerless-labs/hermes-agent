@@ -3,7 +3,8 @@
 A container's mounts are fixed when it starts, while chat caches (``terminal.docker_cache_scope: chat``) live in
 ``<cache dir>/chats/<chat>``. A sandbox the host keys for several sessions (``chat_view`` override) mounts its own
 view directory instead, read-only, at the same container paths; before each command the host hard-links the
-current chat's cache files into the view and drops the ones whose source is gone. The view only ever holds chats
+current chat's cache files (with ``line``: the speaker's line and the chat's shared part) into the view and drops
+the ones whose source is gone. The view only ever holds chats
 that sessions using this sandbox ran in, and is removed with the sandbox.
 """
 
@@ -16,7 +17,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from hermes_constants import current_chat_cache_scope, get_hermes_home
+from hermes_constants import get_hermes_home, readable_chat_cache_scopes
 
 logger = logging.getLogger(__name__)
 
@@ -59,12 +60,13 @@ class ChatView:
                 for arg in ("-v", f"{self.path / relative}:{container}:ro")]
 
     def sync_current_chat(self) -> None:
-        slug = current_chat_cache_scope()
-        if not slug:
+        slugs = readable_chat_cache_scopes()
+        if not slugs:
             return
         with self._lock:
             for host, relative, _ in self._roots:
-                _mirror(host / "chats" / slug, self.path / relative / "chats" / slug)
+                for slug in slugs:
+                    _mirror(host / "chats" / slug, self.path / relative / "chats" / slug)
 
     def remove(self) -> None:
         shutil.rmtree(self.path, ignore_errors=True)

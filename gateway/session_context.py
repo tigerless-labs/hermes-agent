@@ -117,8 +117,8 @@ def scoped_current_session_id(session_id: str | None = None) -> Iterator[None]:
 
 @contextmanager
 def delivering_session_vars(*, platform: str, chat_id: str, session_key: str,
-                            session_id: Callable[[], str]) -> Iterator[None]:
-    """Bind the chat and session a reply was produced in while its attachments are validated.
+                            session_id: Callable[[], str], user_id: str = "") -> Iterator[None]:
+    """Bind the chat, person and session a reply was produced in while its attachments are validated.
 
     The adapter delivers a turn's reply after the turn cleared its session vars, so without this the
     chat-scoped cache sees no chat (it allows nothing) and the sandbox fetch sees no session (it looks
@@ -133,7 +133,7 @@ def delivering_session_vars(*, platform: str, chat_id: str, session_key: str,
         return resolved[0]
 
     bound = ((_SESSION_PLATFORM, platform), (_SESSION_CHAT_ID, chat_id), (_SESSION_KEY, session_key),
-             (_SESSION_ID, ""), (_DELIVERING_SESSION_ID, once))
+             (_SESSION_USER_ID, user_id), (_SESSION_ID, ""), (_DELIVERING_SESSION_ID, once))
     tokens = [(var, var.set(value)) for var, value in bound]
     try:
         yield
